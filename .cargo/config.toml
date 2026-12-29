@@ -1,0 +1,3 @@
+# x86-64-v3 = AVX2 machines (Intel 2013+, AMD 2015+). main.rs checks this at start-up.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]

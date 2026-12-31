@@ -19,15 +19,15 @@ fn exact(w: usize, h: usize, crf: f32, threads: usize, keyint: u32, noise: u32, 
     exact_pics(w, h, crf, threads, keyint, n, &format!("noise {noise}"), |t| picture(w, h, if t == 5 { 400 } else { t }, noise), |t| t == 9 && noise == 20)
 }
 fn exact_pics(w: usize, h: usize, crf: f32, threads: usize, keyint: u32, n: usize, what: &str, pic: impl Fn(usize) -> Yuv, cut: impl Fn(usize) -> bool) {
-    let mut e = Encoder::new(Config { width: w, height: h, fps: (30, 1), crf, keyint, threads, full_range: false, matrix: 5, verify: true });
+    let mut e = Encoder::new(Config { width: w, height: h, fps: (30, 1), crf, keyint, threads, full_range: false, color: [2, 2, 5], sar: (4, 3), fast: crf as u32 & 1 == 1, verify: true });
     let (s, p) = e.headers(); let mut bs = vec![]; for x in [&s, &p] { bs.extend([0, 0, 0, 1]); bs.extend(x) } let mut want = vec![];
     let mut t = 0;
     let mut add = |v: Vec<Packet>| for p in v { let k = p.data; let mut i = 0; while i < k.len() { let l = u32::from_be_bytes(k[i..i + 4].try_into().unwrap()) as usize; bs.extend([0, 0, 0, 1]); bs.extend(&k[i + 4..i + 4 + l]); i += 4 + l } };
     while t < n {
         if cut(t) { e.cut() }
         let k = e.room().min(n - t); let pics: Vec<std::sync::Arc<Yuv>> = (t..t + k).map(|t| std::sync::Arc::new(pic(t))).collect(); t += k;
-        add(e.encode(&pics));
-        for r in e.recon.drain(..) { want.extend(r) }
+        let blocks = w.div_ceil(16) * h.div_ceil(16); let plan = if t & 1 == 0 { Plan::default() } else { Plan { dq: (0..blocks).map(|i| (i * 7 % 11) as f32).collect(), hint: (0..blocks).map(|i| [(i % 40) as i16 * 9 - 180, (i % 17) as i16 * 9 - 72]).collect(), fade: (t % 3 == 0).then_some([(48 + t as i32 % 40, t as i32 % 50 - 25), (127, -128), (t as i32 % 128, 64)]) } };
+        add(e.encode(&pics, plan)); let mut r = std::mem::take(&mut e.recon); r.sort_by_key(|r| r.0); for r in r { want.extend(r.1) }
     }
     add(e.finish());
     let f = std::env::temp_dir().join(format!("rempeg-test-{}-{w}x{h}-{crf}-{threads}-{keyint}-{n}.h264", std::process::id())); std::fs::write(&f, &bs).unwrap();
@@ -53,9 +53,9 @@ fn exact_pics(w: usize, h: usize, crf: f32, threads: usize, keyint: u32, n: usiz
         std::sync::Arc::new(o) }).collect();
     let mut stray = 0;
     for crf in [12., 17., 22.] {
-        let mut e = Encoder::new(Config { width: w, height: h, fps: (30, 1), crf, keyint: 250, threads: 2, full_range: false, matrix: 5, verify: true }); let (mut t, mut got) = (0, vec![]);
-        while t < n { let k = e.room().min(n - t); e.encode(&pics[t..t + k]); t += k; got.extend(e.recon.drain(..)) }
-        e.finish(); got.extend(e.recon.drain(..)); assert_eq!(got.len(), n);
+        let mut e = Encoder::new(Config { width: w, height: h, fps: (30, 1), crf, keyint: 250, threads: 2, full_range: false, color: [2, 2, 5], sar: (1, 1), fast: false, verify: true }); let (mut t, mut got) = (0, vec![]);
+        while t < n { let k = e.room().min(n - t); e.encode(&pics[t..t + k], Plan::default()); t += k; let mut r = std::mem::take(&mut e.recon); r.sort_by_key(|r| r.0); got.extend(r.into_iter().map(|r| r.1)) }
+        e.finish(); assert_eq!(got.len(), n);
         for (g, p) in got.iter().zip(&pics) { for y in 1..h - 1 { for x in 1..w - 1 {
             let i = y * p.w + x; let c = p.y[i]; if [i - 1, i + 1, i - p.w, i + p.w].iter().all(|&j| p.y[j].abs_diff(c) < 6) && g[y * w + x].abs_diff(c) > 30 { stray += 1 } } } }
     }
@@ -71,6 +71,27 @@ fn args(s: &str) -> Vec<String> { s.split_whitespace().map(String::from).collect
 }
 #[test] fn cli_falls_back() {
     for a in ["-i a.mp4 -i b.wav -c:v copy -c:a aac o.mp4", "-i a.mp3 o.wav", "-i a.mp4 -vf scale=2:2 o.mp4", "-framerate 30 -i f%d.png -pix_fmt yuv420p o.mp4", "-f rawvideo -s 4x4 -r 30 -i - -r 60 o.mp4", "-framerate 30 -i f%d.jpg -c:v libx265 -pix_fmt yuv420p o.mp4", "-framerate 30 -i f%d.jpg -pix_fmt yuv444p o.mp4"] { assert!(parse(&args(a)).is_err(), "{a}") }
+}
+#[test] fn bridge_plan() {
+    let p = |a: &str| bridge::plan(&args(a)); let j = |v: &[String]| v.join(" ");
+    let a = p("-y -ss 1 -i a.mp4 -vf scale=640:-2 -c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p -c:a copy -movflags +faststart o.mp4").unwrap();
+    assert_eq!(j(&a.read), "-ss 1 -i a.mp4 -vf scale=640:-2 -c:a copy -sn"); assert_eq!(j(&a.join), "-movflags +faststart"); assert!(a.simple && a.fast && a.overwrite && !a.stdin && a.crf == 18. && a.out == "o.mp4");
+    let a = p("-f gif -i - o.mkv").unwrap(); assert!(a.stdin && !a.simple); let a = p("-i a.mkv -map 0 -c:s mov_text o.mp4").unwrap(); assert_eq!(j(&a.read), "-i a.mkv -map 0 -c:s subrip -c:a aac"); assert_eq!(j(&a.join), "-c:s mov_text");
+    for a in ["-i a.mp4 -c:v libx265 o.mp4", "-i a.mp4 -c copy o.mp4", "-i a.mp4 -b:v 5M o.mp4", "-i a.mp4 -pix_fmt yuv444p o.mp4", "-i a.mp4 -vn o.mp4", "-i a.mp4 o.gif", "-i a.mp4 o.webm", "-i a.mp4 a.mp4 b.mp4", "-i a.mp4 f%d.png", "-i a.mp4 -x264-params ref=1 o.mp4", "-i a.mp4 -f mpegts o.ts", "-i a.mp4 -c:v libx264 -f mpegts udp://x", "a.mp4", "-i a.mp4 -crf"] { assert!(p(a).is_err(), "{a}") }
+    for (ns, r) in [(33333333, (30, 1)), (33366666, (30000, 1001)), (41708333, (24000, 1001)), (80000000, (25, 2)), (16683333, (60000, 1001)), (6944444, (144, 1)), (66666666, (15, 1))] { assert_eq!(bridge::rate(ns), Some(r), "{ns}") } assert_eq!(bridge::rate(0), None);
+}
+#[test] fn damaged_stream() {
+    let d = ffmpeg_make("-f lavfi -i testsrc2=s=64x48:r=25 -f lavfi -i sine -t 1 -c:v rawvideo -pix_fmt yuv420p -c:a aac", "mkv"); let side = std::env::temp_dir().join(format!("rempeg-test-{}-side.mkv", std::process::id()));
+    let run = |v: &[u8]| -> Result<usize, String> { let mut x = bridge::Demux::open(Box::new(std::io::Cursor::new(v.to_vec())), &side)?; let mut n = 0; while let Some(f) = x.next()? { assert_eq!(f.len(), x.pic.w * x.pic.h * 3 / 2); n += 1 } Ok(n) };
+    assert_eq!(run(&d), Ok(25)); mangle(&d[..60000.min(d.len())], 3000, |v| { let _ = run(v); }); let _ = std::fs::remove_file(&side);
+}
+/// A whole job through the bridge: filter, sound, and the same length and rate as asked for.
+#[test] fn bridge_job() {
+    let dir = std::env::temp_dir().join(format!("rempeg-test-{}-job", std::process::id())); std::fs::create_dir_all(&dir).unwrap(); let f = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    std::fs::write(f("a.mkv"), ffmpeg_make("-f lavfi -i testsrc2=s=128x96:r=24 -f lavfi -i sine -t 2 -c:v ffv1 -c:a flac", "mkv")).unwrap();
+    let a: Vec<String> = ["-y", "-v", "error", "-i", &f("a.mkv"), "-vf", "hflip,scale=64:48", "-c:v", "libx264", "-crf", "20", &f("o.mp4")].iter().map(|s| s.to_string()).collect(); let p = bridge::plan(&a).unwrap(); assert_eq!(bridged(&p).unwrap().unwrap().0, 48);
+    let o = Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name,width,height,r_frame_rate", "-of", "csv=p=0", &f("o.mp4")]).output().unwrap(); assert_eq!(String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>(), ["h264,64,48,24/1", "aac,0/0"]);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "working files left behind"); let _ = std::fs::remove_dir_all(&dir);
 }
 #[test] fn broken_jpeg_is_an_error() {
     assert!(jpeg::decode(&[0xff, 0xd8, 0xff, 0xda, 0, 2], false).is_err()); assert!(jpeg::decode(b"hello", false).is_err()); assert!(next_jpeg(&mut &[0xffu8, 0xd8, 0xff][..]).is_err()); assert!(next_jpeg(&mut &[][..]).unwrap().is_none());

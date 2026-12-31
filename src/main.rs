@@ -1,8 +1,9 @@
 //! rempeg: an ffmpeg-style command that turns frames into H.264 MP4 quickly.
 //! Jobs outside the native path are handed, unchanged, to the real ffmpeg.
-mod cabac; mod dsp; mod h264; mod jpeg; mod mp4; mod tables;
+mod bridge; mod cabac; mod dsp; mod h264; mod jpeg; mod look; mod mp4; mod tables;
 #[cfg(test)] mod tests;
 use h264::{Config, Encoder, Yuv};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
@@ -12,7 +13,7 @@ enum Pix { Yuv420, Rgb(usize, [usize; 3]) }
 #[derive(Clone, PartialEq, Debug)]
 enum Input { JpegPipe(String), JpegSeq(String, u32), Raw(String, Pix, usize, usize), Concat(String), Copy(String) }
 #[derive(Clone, PartialEq, Debug)]
-struct Job { input: Input, fps: (u32, u32), crf: f32, gop: u32, threads: usize, faststart: bool, overwrite: bool, quiet: bool, out: String }
+struct Job { input: Input, fps: (u32, u32), crf: f32, gop: u32, threads: usize, fast: bool, faststart: bool, overwrite: bool, quiet: bool, out: String }
 
 const HELP: &str = "rempeg 0.3.1 - fast frames-to-MP4 encoder with ffmpeg-style options
 
@@ -36,6 +37,8 @@ fn parse_fps(s: &str) -> Option<(u32, u32)> {
     ok((f * 1000.).round() as u32, 1000)
 }
 
+fn cores(asked: usize) -> usize { if asked > 0 { asked.min(64) } else { std::thread::available_parallelism().map_or(4, |n| n.get()).min(16) } }
+
 /// Split `dir/%04d.jpg` into prefix, zero-padded width and suffix.
 fn pattern(p: &str) -> Option<(&str, usize, &str)> {
     let (a, r) = p.split_once('%')?; let (w, b) = r.split_once('d')?; if b.contains('%') || !w.bytes().all(|c| c.is_ascii_digit()) || w.len() > 2 { return None }
@@ -46,7 +49,7 @@ fn pattern(p: &str) -> Option<(&str, usize, &str)> {
 fn parse(args: &[String]) -> Result<Job, String> {
     let (mut fmt, mut dec, mut pix, mut size, mut fps, mut input, mut start) = (None, None, None, None, None, None::<String>, 0);
     let (mut codec, mut crf, mut gop, mut threads, mut faststart, mut opix, mut ofps, mut out) = (None, 23f32, 250u32, 0usize, false, None, None, None::<String>);
-    let (mut over, mut quiet) = (false, false); let mut it = args.iter();
+    let (mut over, mut quiet, mut fast) = (false, false, false); let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "-" || !a.starts_with('-') { if out.is_some() { return Err("several outputs".into()) } out = Some(a.clone()); continue }
         if out.is_some() && !matches!(a.as_str(), "-y" | "-n") { return Err(format!("option {a} after the output")) }
@@ -58,7 +61,7 @@ fn parse(args: &[String]) -> Result<Job, String> {
             ("-s" | "-video_size" | "-s:v", true) => size = Some(v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).ok_or_else(bad)?),
             ("-framerate" | "-r", true) => fps = Some(parse_fps(v).ok_or_else(bad)?), ("-start_number", true) => start = v.parse().map_err(|_| bad())?, ("-safe" | "-threads", true) => {}
             ("-i", true) => input = Some(v.into()), ("-i", false) => return Err("several inputs".into()),
-            ("-c:v" | "-vcodec" | "-codec:v" | "-c" | "-codec", false) => codec = Some(v), ("-preset", false) => {}
+            ("-c:v" | "-vcodec" | "-codec:v" | "-c" | "-codec", false) => codec = Some(v), ("-preset", false) => fast = bridge::preset(v).ok_or_else(bad)?,
             ("-crf", false) => crf = v.parse().ok().filter(|c| (0.0..=51.).contains(c)).ok_or_else(bad)?, ("-g", false) => gop = v.parse().ok().filter(|&g| g > 0).ok_or_else(bad)?,
             ("-threads", false) => threads = v.parse().map_err(|_| bad())?, ("-pix_fmt", false) => opix = Some(v), ("-r", false) => ofps = Some(parse_fps(v).ok_or_else(bad)?),
             ("-movflags", false) if matches!(v, "+faststart" | "faststart") => faststart = true, ("-f", false) if v == "mp4" => {}
@@ -67,7 +70,6 @@ fn parse(args: &[String]) -> Result<Job, String> {
     }
     let (i, out) = (input.ok_or("no input")?, out.ok_or("no output")?);
     if out == "-" || !matches!(out.rsplit('.').next(), Some("mp4" | "m4v" | "mov")) { return Err(format!("output type of {out}")) }
-    if threads > 0 { threads = threads.min(64) } else { threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) }
     let copy = codec == Some("copy");
     if fmt != Some("rawvideo") && (size.is_some() || pix.is_some()) || copy && fps.is_some() { return Err("input options".into()) }
     let input = match (fmt, dec) {
@@ -87,7 +89,7 @@ fn parse(args: &[String]) -> Result<Job, String> {
         if opix != Some("yuv420p") && !(opix.is_none() && matches!(input, Input::Raw(_, Pix::Yuv420, ..))) { return Err("output pixel format other than yuv420p".into()) }
     }
     let fps = fps.unwrap_or((25, 1)); if ofps.is_some_and(|o| o.0 as u64 * fps.1 as u64 != fps.0 as u64 * o.1 as u64) { return Err("frame-rate conversion".into()) }
-    Ok(Job { input, fps, crf, gop, threads, faststart, overwrite: over, quiet, out })
+    Ok(Job { input, fps, crf, gop, threads: cores(threads), fast, faststart, overwrite: over, quiet, out })
 }
 
 /// Read one JPEG from a stream of back-to-back JPEGs. None at a clean end.
@@ -132,15 +134,16 @@ fn raw_frame(d: &[u8], p: Pix, w: usize, h: usize) -> Yuv {
     o
 }
 
-type Frame = Result<(Yuv, usize, usize), String>;
+type Frame = Result<(Yuv, usize, usize, look::Low), String>;
 /// Helper threads end here instead of returning: a thread that finishes while the main thread is inside
 /// `exit(1)` could make the whole program report success (seen with the Windows build).
 fn rest() -> ! { loop { std::thread::park() } }
 
 /// Reader thread + decode workers. Frames arrive in order through a queue of one-shot channels.
-fn frames(input: Input, workers: usize) -> Result<mpsc::Receiver<mpsc::Receiver<Frame>>, String> {
+fn frames(input: Input, workers: usize, demux: Option<Arc<Mutex<bridge::Demux>>>) -> Result<mpsc::Receiver<mpsc::Receiver<Frame>>, String> {
     let open = |p: &str| -> Result<Box<dyn BufRead + Send>, String> { Ok(if p == "-" || p == "pipe:0" || p == "pipe:" { Box::new(BufReader::with_capacity(1 << 20, std::io::stdin())) } else { Box::new(BufReader::with_capacity(1 << 20, std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?)) }) };
     let mut src: Box<dyn FnMut() -> Result<Option<Vec<u8>>, String> + Send> = match &input {
+        _ if demux.is_some() => { let d = demux.unwrap(); Box::new(move || d.lock().unwrap().next()) }
         Input::JpegPipe(p) => { let mut r = open(p)?; Box::new(move || next_jpeg(&mut r)) }
         Input::JpegSeq(p, s) => {
             let (a, width, b) = pattern(p).ok_or("bad image pattern")?; let (a, b, mut n) = (a.to_string(), b.to_string(), *s as u64); let name = move |n: u64| format!("{a}{n:0width$}{b}");
@@ -154,7 +157,8 @@ fn frames(input: Input, workers: usize) -> Result<mpsc::Receiver<mpsc::Receiver<
     let (otx, orx) = mpsc::sync_channel(workers + 2); let (wtx, wrx) = mpsc::channel::<(Vec<u8>, mpsc::Sender<Frame>)>(); let wrx = Arc::new(Mutex::new(wrx));
     for _ in 0..workers { let rx = wrx.clone(); let input = input.clone();
         std::thread::spawn(move || { loop { let j = rx.lock().unwrap().recv(); let Ok((d, tx)) = j else { break };
-            let _ = tx.send(match &input { Input::Raw(_, p, w, h) => Ok((raw_frame(&d, *p, *w, *h), *w, *h)), _ => jpeg::decode(&d, false) }); } rest() }); }
+            let f = match &input { Input::Raw(_, p, w, h) => Ok((raw_frame(&d, *p, *w, *h), *w, *h)), _ => jpeg::decode(&d, false) };
+            let _ = tx.send(f.map(|(y, w, h)| { let l = look::Low::new(&y); (y, w, h, l) })); } rest() }); }
     std::thread::spawn(move || { loop {
         let (tx, rx) = mpsc::channel(); if otx.send(rx).is_err() { break }
         match src() { Ok(Some(d)) => { let _ = wtx.send((d, tx)); } Ok(None) => break, Err(e) => { let _ = tx.send(Err(e)); break } }
@@ -172,31 +176,47 @@ fn scene_change(a: &Yuv, b: &Yuv) -> bool {
 /// A half-written MP4 has no index and cannot be played, so it is removed when a job fails.
 fn cleanup<T>(j: &Job, started: bool, r: Result<T, String>) -> Result<T, String> { if r.is_err() && started { let _ = std::fs::remove_file(&j.out); } r }
 
-fn encode(j: &Job) -> Result<(usize, u64), String> { let mut started = false; let r = encode_to(j, &mut started); cleanup(j, started, r) }
-fn encode_to(j: &Job, started: &mut bool) -> Result<(usize, u64), String> {
-    let rx = frames(j.input.clone(), j.threads.min(4))?; let mut st: Option<(Encoder, mp4::Writer, usize, usize)> = None; let mut last = Instant::now(); let mut n = 0;
+fn encode(j: &Job) -> Result<(usize, u64), String> { let mut started = false; let r = encode_to(j, None, &mut started); cleanup(j, started, r) }
+fn encode_to(j: &Job, demux: Option<(Arc<Mutex<bridge::Demux>>, bridge::Picture)>, started: &mut bool) -> Result<(usize, u64), String> {
+    let rx = frames(j.input.clone(), j.threads.min(4), demux.as_ref().map(|d| d.0.clone()))?; let mut st: Option<(Encoder, mp4::Writer)> = None; let mut last = Instant::now(); let (mut n, mut at) = (0, 0); let mut prev: Option<(Arc<Yuv>, look::Low)> = None;
     let mult = if j.fps.0 < 10000 { 10000u32.div_ceil(j.fps.0) } else { 1 }.next_power_of_two(); // same timescales ffmpeg picks (30 fps -> 15360)
-    let (mut batch, mut prev): (Vec<Arc<Yuv>>, Option<Arc<Yuv>>) = (vec![], None);
-    let put = |m: &mut mp4::Writer, v: Vec<h264::Packet>| -> Result<(), String> { for p in v { m.push(&p.data, j.fps.1 * mult, 0, p.key).map_err(|e| format!("{}: {e}", j.out))? } Ok(()) };
-    let flush = |e: &mut Encoder, m: &mut mp4::Writer, b: &mut Vec<Arc<Yuv>>, prev: &mut Option<Arc<Yuv>>| -> Result<(), String> {
-        if b.is_empty() { return Ok(()) }
-        put(m, e.encode(b))?; *prev = b.pop(); b.clear(); Ok(())
-    };
-    while let Ok(f) = rx.recv() {
-        let Ok(f) = f.recv() else { break }; let (y, w, h) = f.map_err(|e| format!("frame {n}: {e}"))?;
-        if st.is_none() {
-            if w % 2 != 0 || h % 2 != 0 { return Err(format!("frame size {w}x{h}: width and height must be even for yuv420p")) }
-            let e = Encoder::new(Config { width: w, height: h, fps: j.fps, crf: j.crf, keyint: j.gop, threads: j.threads, full_range: false, matrix: if matches!(j.input, Input::Raw(_, Pix::Yuv420, ..)) { 2 } else { 5 }, verify: false });
-            let (s, p) = e.headers(); let t = mp4::Track { entry: mp4::avc1(w as u16, h as u16, &s, &p), timescale: j.fps.0 * mult, w: w as u16, h: h as u16, media_start: 0 };
-            st = Some((e, mp4::Writer::create(&j.out, t, j.faststart).map_err(|e| format!("{}: {e}", j.out))?, w, h)); *started = true;
+    let dur = j.fps.1 * mult; let mut sent = 0u64; let mut size = (0, 0); let mut open = true; let mut queue: VecDeque<Ahead> = VecDeque::new();
+    loop {
+        // Look up to LOOK frames ahead, fewer for very large pictures so memory stays bounded.
+        let depth = if size.0 == 0 { 1 } else { (LOOK * 1920 * 1088 / (size.0 * size.1)).clamp(2 * h264::GROUP, LOOK) };
+        while open && queue.len() < depth {
+            let Some(f) = rx.recv().ok().and_then(|f| f.recv().ok()) else { open = false; break }; let (y, w, h, mut low) = f.map_err(|e| format!("frame {n}: {e}"))?;
+            if n == 0 { if w % 2 != 0 || h % 2 != 0 { return Err(format!("frame size {w}x{h}: width and height must be even for yuv420p")) } size = (w, h) }
+            if (w, h) != size { return Err(format!("frame {n} is {w}x{h}, but the video is {}x{}", size.0, size.1)) }
+            let mut fresh = false; let cut = queue.back().map(|p| (&p.pic, &p.low)).or(prev.as_ref().map(|p| (&p.0, &p.1))).is_none_or(|(p, l)| { low.track(l); let new = low.novelty(); fresh = new > 0.8 && scene_change(p, &y); fresh && n - at >= 12 }); if cut { at = n }
+            queue.push_back(Ahead { pic: Arc::new(y), low, cut, fresh }); n += 1;
         }
-        let (e, m, w0, h0) = st.as_mut().unwrap(); if (w, h) != (*w0, *h0) { return Err(format!("frame {n} is {w}x{h}, but the video is {w0}x{h0}")) }
-        if batch.last().or(prev.as_ref()).is_some_and(|p: &Arc<Yuv>| scene_change(p, &y)) { flush(e, m, &mut batch, &mut prev)?; e.cut() }
-        batch.push(Arc::new(y)); n += 1; if batch.len() == e.room() { flush(e, m, &mut batch, &mut prev)? }
-        if !j.quiet && last.elapsed().as_millis() > 500 { let _ = write!(std::io::stderr(), "\rframe {n}"); last = Instant::now() }
+        if queue.is_empty() { break }
+        let (w, h) = size; if st.is_none() {
+            let (color, full_range, sar) = match &demux { Some((_, p)) => (p.color, p.full, p.sar), None => ([2, 2, if matches!(j.input, Input::Raw(_, Pix::Yuv420, ..)) { 2 } else { 5 }], false, (1, 1)) };
+            let e = Encoder::new(Config { width: w, height: h, fps: j.fps, crf: j.crf, keyint: j.gop, threads: j.threads, full_range, color, sar, fast: j.fast, verify: false });
+            let (s, p) = e.headers(); let t = mp4::Track { entry: mp4::avc1(w as u16, h as u16, sar, &s, &p), timescale: j.fps.0 * mult, w: (w as u64 * sar.0 as u64 / sar.1 as u64).clamp(1, 65535) as u16, h: h as u16, media_start: dur as i64 };
+            st = Some((e, mp4::Writer::create(&j.out, t, j.faststart).map_err(|e| format!("{}: {e}", j.out))?)); *started = true;
+        }
+        let (e, m) = st.as_mut().unwrap(); if queue[0].cut { e.cut() } let key = e.room() == 1;
+        let most = e.room().min(queue.len()).min((1..queue.len()).find(|&i| queue[i].cut).unwrap_or(usize::MAX)); let g = group(&queue, most);
+        let end = (g..queue.len()).find(|&i| queue[i].cut).unwrap_or(queue.len());
+        let plan = look::plan(prev.as_ref().map(|p| &p.1), &queue.iter().take(end).map(|a| &a.low).collect::<Vec<_>>(), g - 1, key, 1.2); let pics: Vec<_> = queue.iter().take(g).map(|a| a.pic.clone()).collect();
+        let mut out = e.encode(&pics, plan); for a in queue.drain(..g) { prev = Some((a.pic, a.low)) } if !open && queue.is_empty() { out.extend(e.finish()) }
+        // Frames are stored in decoding order; the offset says when to show them.
+        for p in out { m.push(&p.data, dur, (p.show + 1 - sent.min(p.show + 1)) as i32 * dur as i32, p.key).map_err(|e| format!("{}: {e}", j.out))?; sent += 1 }
+        if !j.quiet && last.elapsed().as_millis() > 500 { let _ = write!(std::io::stderr(), "\rframe {sent}"); last = Instant::now() }
     }
-    if let Some((e, m, ..)) = st.as_mut() { flush(e, m, &mut batch, &mut prev)?; put(m, e.finish())? }
     st.ok_or("no frames in the input")?.1.finish().map_err(|e| format!("{}: {e}", j.out))
+}
+/// A frame waiting to be encoded. `cut`: it starts a new scene. `fresh`: nothing like the frame before it.
+struct Ahead { pic: Arc<Yuv>, low: look::Low, cut: bool, fresh: bool }
+const LOOK: usize = 40;
+/// How many frames the next group takes: it never spans a sudden change.
+fn group(q: &VecDeque<Ahead>, most: usize) -> usize {
+    let most = most.min(h264::GROUP); if q[0].fresh { return 1 }
+    let most = (1..most).find(|&i| q[i].fresh).unwrap_or(most); let mut sum = 0.;
+    (0..most).take_while(|&i| { sum += q[i].low.novelty(); i < 2 || sum < 1.6 }).count().max(1)
 }
 
 /// Paths from a concat list. Only `file` lines are understood.
@@ -228,12 +248,35 @@ fn is_me(p: &std::path::Path) -> bool {
 fn fallback(args: &[std::ffi::OsString], why: &str) -> ! {
     let die = |m: &str| -> ! { say(m); std::process::exit(1) };
     if std::env::var_os("REMPEG_NO_FALLBACK").is_some() { die(&format!("not supported natively: {why}")) }
-    let exe = std::env::var_os("REMPEG_FFMPEG").map(std::path::PathBuf::from).or_else(|| std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })).find(|p| p.is_file() && !is_me(p)));
+    let exe = find_ffmpeg();
     let Some(exe) = exe else { die(&format!("not supported natively ({why}), and no ffmpeg was found to hand it to")) };
     // Marker stops an endless loop if that ffmpeg is itself a wrapper around rempeg.
     if std::env::var_os("REMPEG_CHILD").is_some() { die("the ffmpeg on PATH leads back to rempeg; set REMPEG_FFMPEG") }
     say(&format!("using ffmpeg for this job ({why})"));
     match std::process::Command::new(&exe).args(args).env("REMPEG_CHILD", "1").status() { Ok(s) => std::process::exit(s.code().unwrap_or(1)), Err(e) => die(&format!("{}: {e}", exe.display())) }
+}
+
+fn find_ffmpeg() -> Option<std::path::PathBuf> {
+    std::env::var_os("REMPEG_FFMPEG").map(std::path::PathBuf::from).or_else(|| std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })).find(|p| p.is_file() && !is_me(p)))
+}
+
+/// Let ffmpeg read and filter, encode the picture here, join it with the sound. `None`: nothing was done, ffmpeg should take the whole job.
+fn bridged(p: &bridge::Plan) -> Option<Result<(usize, u64), String>> {
+    if std::fs::canonicalize(&p.out).is_ok_and(|o| p.read.windows(2).any(|w| w[0] == "-i" && std::fs::canonicalize(&w[1]).is_ok_and(|i| i == o))) { return Some(Err("input and output are the same file".into())) }
+    let exe = find_ffmpeg()?; let tmp = bridge::Temp::new(&p.out); let mut child = match bridge::start(&exe, p) { Ok(c) => c, Err(e) => return Some(Err(e)) };
+    let r = (|| {
+        let d = match bridge::Demux::open(Box::new(child.stdout.take().unwrap()), &tmp.1) { Ok(d) => d, Err(e) => { let bad = child.wait().is_ok_and(|s| !s.success()); return if bad { Some(Err("ffmpeg could not read the input".into())) } else if p.stdin { Some(Err(e)) } else { None } } };
+        let pic = d.pic; let (side, simple) = (d.has_rest(), p.simple && !d.has_rest());
+        if pic.w % 2 + pic.h % 2 > 0 { return Some(Err(format!("frame size {}x{}: H.264 needs even sizes; add -vf \"crop=trunc(iw/2)*2:trunc(ih/2)*2\"", pic.w, pic.h))) }
+        if pic.fps.0 == 0 || pic.w > 16384 || pic.h > 16384 { return if p.stdin { Some(Err("unusual frame rate or size".into())) } else { None } }
+        let video = tmp.0.to_string_lossy().into_owned(); let d = Arc::new(Mutex::new(d));
+        let j = Job { input: Input::Raw(String::new(), Pix::Yuv420, pic.w, pic.h), fps: pic.fps, crf: p.crf, gop: p.gop, threads: cores(p.threads), fast: p.fast, faststart: simple && p.join.iter().any(|a| a.ends_with("faststart")), overwrite: true, quiet: p.quiet, out: video };
+        let mut started = false; let r = encode_to(&j, Some((d.clone(), pic)), &mut started); let r = match r { Ok(r) => r, Err(e) => { let _ = child.kill(); let failed = child.wait().is_ok_and(|s| s.code().is_some_and(|c| c != 0)); return Some(Err(if failed { "ffmpeg stopped with an error".into() } else { e })) } };
+        if !child.wait().is_ok_and(|s| s.success()) { return Some(Err("ffmpeg stopped with an error".into())) }
+        if simple { return Some(std::fs::rename(&tmp.0, &p.out).map(|_| r).map_err(|e| format!("{}: {e}", p.out))) }
+        let start = d.lock().unwrap().start.unwrap_or(0); Some(bridge::join(&exe, p, &tmp.0, side.then_some(&tmp.1), if side { start } else { 0 }).map(|_| (r.0, std::fs::metadata(&p.out).map_or(r.1, |m| m.len()))))
+    })();
+    let _ = child.kill(); let _ = child.wait(); tmp.clear(); r
 }
 
 fn main() {
@@ -243,7 +286,11 @@ fn main() {
     let args: Vec<String> = match raw.iter().map(|a| a.to_str().map(String::from)).collect() { Some(a) => a, None => fallback(&raw, "an argument that is not Unicode") };
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "-help") { let _ = writeln!(std::io::stdout(), "{HELP}"); return }
     if args[0] == "--version" { let _ = writeln!(std::io::stdout(), "rempeg 0.3.1"); return }
-    let j = match parse(&args) { Ok(j) => j, Err(why) => fallback(&raw, &why) };
+    let j = match parse(&args) { Ok(j) => j, Err(why) => {
+        let p = match bridge::plan(&args) { Ok(p) if std::env::var_os("REMPEG_CHILD").is_none() && std::env::var_os("REMPEG_NO_FALLBACK").is_none() => p, Ok(_) => fallback(&raw, &why), Err(why) => fallback(&raw, &why) };
+        if !p.overwrite && std::path::Path::new(&p.out).exists() { say(&format!("{} already exists (use -y to overwrite)", p.out)); std::process::exit(1) }
+        if !p.quiet { say("ffmpeg reads the input, rempeg encodes it") } let t = Instant::now(); let Some(r) = bridged(&p) else { fallback(&raw, "input the bridge cannot carry") }; report(&p.out, p.quiet, t, r)
+    } };
     let readers = if matches!(j.input, Input::Concat(_) | Input::Copy(_)) { match open_copy(&j) { Ok(r) => Some(r), Err(why) => fallback(&raw, &why) } } else { None };
     let fail = |m: String| -> ! { say(&m); std::process::exit(1) };
     if !j.overwrite && std::path::Path::new(&j.out).exists() { fail(format!("{} already exists (use -y to overwrite)", j.out)) }
@@ -252,5 +299,8 @@ fn main() {
     let t = Instant::now(); let r = match readers { Some(r) => copy(&j, r), None => encode(&j) };
     // An image sequence can still go to ffmpeg if its first image is a kind of JPEG we do not read.
     if let (Err(e), Input::JpegSeq(..)) = (&r, &j.input) { if e.starts_with("frame 0: ") { fallback(&raw, e) } }
-    match r { Ok((n, b)) => if !j.quiet { let s = t.elapsed().as_secs_f64(); let _ = writeln!(std::io::stderr(), "\r{}: {n} frames, {:.1} MB in {s:.2} s ({:.0} fps)", j.out, b as f64 / 1e6, n as f64 / s); }, Err(e) => fail(e) }
+    report(&j.out, j.quiet, t, r)
+}
+fn report(out: &str, quiet: bool, t: Instant, r: Result<(usize, u64), String>) -> ! {
+    match r { Ok((n, b)) => { if !quiet { let s = t.elapsed().as_secs_f64(); let _ = writeln!(std::io::stderr(), "\r{}: {n} frames, {:.1} MB in {s:.2} s ({:.0} fps)", out, b as f64 / 1e6, n as f64 / s); } std::process::exit(0) } Err(e) => { say(&e); std::process::exit(1) } }
 }

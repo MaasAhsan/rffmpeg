@@ -222,6 +222,13 @@ pub fn copy(d: &mut [u8], sd: usize, s: &[u8], ss: usize, w: usize, h: usize) {
     for y in 0..h { d[y * sd..y * sd + w].copy_from_slice(&s[y * ss..y * ss + w]) }
 }
 
+/// Weighted mean of two predictions, into the first. `w`: weight of the second in 1/64.
+#[inline(always)]
+pub fn blend(w: i32, d: &mut [u8], sd: usize, s: &[u8], ss: usize, n: usize, h: usize) {
+    if w != 32 { let (a, b) = (64 - w as i16, w as i16); for y in 0..h { for (d, s) in d[y * sd..y * sd + n].iter_mut().zip(&s[y * ss..y * ss + n]) { *d = ((*d as i16 * a + *s as i16 * b + 32) >> 6).clamp(0, 255) as u8 } } return }
+    for y in 0..h { for (d, s) in d[y * sd..y * sd + n].iter_mut().zip(&s[y * ss..y * ss + n]) { *d = ((*d as u16 + *s as u16 + 1) >> 1) as u8 } }
+}
+
 /// Single 4x4 block: residual -> levels (raster) -> reconstruction into `d`. Returns non-zero flag.
 pub fn code4(s: &[u8], ss: usize, p: &[u8; 16], d: &mut [u8], sd: usize, qp: i32, dz: i32, lev: &mut [i16; 16]) -> bool {
     let mut c = [0i32; 16];
@@ -437,22 +444,26 @@ pub fn weigh(c: &Soa) -> (u32, u32) {
     for r in c { for i in 0..16 { let a = r[i].unsigned_abs(); n[i] += (a != 0) as u16; s[i] += a as u32 } }
     (n.iter().map(|&v| v as u32).sum(), s.iter().sum())
 }
+/// `weigh` for each 8x8 block of the luma levels; `t8`: they come from the 8x8 transform.
+pub fn weigh8(c: &Soa, t8: bool) -> [(u32, u32); 4] {
+    let mut n = [[0u16; 16]; 2]; let mut s = [[0u16; 16]; 2];
+    for (y, r) in c.iter().enumerate() { let h = t8 as usize & y >> 3; for i in 0..16 { let a = r[i].unsigned_abs(); n[h][i] += (a != 0) as u16; s[h][i] = s[h][i].saturating_add(a) } }
+    std::array::from_fn(|b| { let mut o = (0, 0); for i in 0..16 { let (h, k) = if t8 { (b >> 1, i >> 3) } else { (0, (i >> 3) * 2 + (i >> 1 & 1)) }; if k == if t8 { b & 1 } else { b } { o.0 += n[h][i] as u32; o.1 += s[h][i] as u32 } } o })
+}
+/// Squared error.
 #[inline(always)]
-/// Squared error, where the part of a difference above `peak` counts 17 times: a few stray pixels are far more
-/// visible than the same error spread out as grain.
-pub fn ssd(a: &[u8], sa: usize, b: &[u8], sb: usize, w: usize, h: usize, peak: i16) -> u32 {
+pub fn ssd(a: &[u8], sa: usize, b: &[u8], sb: usize, w: usize, h: usize) -> u32 {
     assert!(a.len() >= sa * (h - 1) + w && b.len() >= sb * (h - 1) + w);
     #[cfg(target_arch = "x86_64")]
     // SAFETY: bounds asserted above (w is 16 or 8); AVX2 is part of the build target and checked at start-up.
     unsafe {
         let mut s = _mm256_setzero_si256();
         for y in 0..h { let ld = |p: *const u8| _mm256_cvtepu8_epi16(if w == 16 { _mm_loadu_si128(p as _) } else { _mm_loadl_epi64(p as _) });
-            let d = _mm256_sub_epi16(ld(a.as_ptr().add(y * sa)), ld(b.as_ptr().add(y * sb))); let e = _mm256_slli_epi16(_mm256_subs_epu16(_mm256_abs_epi16(d), _mm256_set1_epi16(peak)), 2);
-            s = _mm256_add_epi32(s, _mm256_add_epi32(_mm256_madd_epi16(d, d), _mm256_madd_epi16(e, e))) }
+            let d = _mm256_sub_epi16(ld(a.as_ptr().add(y * sa)), ld(b.as_ptr().add(y * sb))); s = _mm256_add_epi32(s, _mm256_madd_epi16(d, d)) }
         let t: [u32; 8] = std::mem::transmute(s); return t.iter().sum();
     }
     #[cfg(not(target_arch = "x86_64"))]
-    { let mut s = 0; for y in 0..h { for x in 0..w { let d = a[y * sa + x] as i32 - b[y * sb + x] as i32; let e = (d.abs() - peak as i32).max(0); s += (d * d + 16 * e * e) as u32 } } s }
+    { let mut s = 0; for y in 0..h { for x in 0..w { let d = a[y * sa + x] as i32 - b[y * sb + x] as i32; s += (d * d) as u32 } } s }
 }
 
 #[inline(always)]

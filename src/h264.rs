@@ -1,4 +1,4 @@
-//! H.264 High-profile encoder: I/P frames, CABAC, 4x4 and 8x8 transforms, quarter-pel motion, adaptive quantization.
+//! H.264 High-profile encoder: I/P/B frames, fades, CABAC, 4x4 and 8x8 transforms, quarter-pel motion, adaptive quantization.
 //! Each frame is cut into independent slices so threads never share mutable pixels.
 use crate::cabac::{Bits, Cabac};
 use crate::dsp::*;
@@ -11,11 +11,11 @@ const CPAD: usize = 16;
 const EDGE: isize = 24;
 /// Quantizer offsets from CRF for key frames, anchors and the frames between them. They put a given CRF at about
 /// the quality x264 (medium) gives for the same number.
-const QI: f32 = 3.; const QA: f32 = 4.; const QD: f32 = 5.;
+const QI: f32 = 3.; const QA: f32 = 3.; const QD: f32 = 5.;
 /// Adaptive quantization: strength and the block energy (log2) that counts as average.
-const AQ: f32 = 0.35; const AQ_MID: f32 = 13.0;
-/// Early-exit thresholds in units of lambda: below these a block is at the noise floor and more search is wasted.
-const K_SEARCH: f32 = 16.; const K_SUB: f32 = 20.; 
+const AQ: f32 = 0.5; const AQ_MID: f32 = 13.5;
+/// Early-exit threshold in units of lambda, normal and fast: below it more motion search is not worth its time.
+const K_SEARCH: [f32; 2] = [4., 20.];
 const ZS: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]; // coding order -> raster 4x4
 const ZR: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]; // raster -> coding order
 const QPC: [u8; 52] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39];
@@ -35,30 +35,44 @@ impl Yuv {
 struct Pic { y: Vec<u8>, hh: Vec<u8>, hv: Vec<u8>, hc: Vec<u8>, u: Vec<u8>, v: Vec<u8>, mbs: Vec<Mb> }
 
 #[derive(Clone, Copy, PartialEq, Default)]
-enum Kind { #[default] Skip, P16, P8, I4, I16 }
+enum Kind { #[default] Skip, Dir, P16, P8, I4, I16 }
 impl Kind { fn intra(self) -> bool { matches!(self, Kind::I4 | Kind::I16) } }
 
+/// `mv`, `mvd`: per list and 8x8 block, zero where unused. `uses`: bit 0 = earlier picture, bit 1 = later one. `dir`: 8x8 blocks
+/// of a B macroblock whose motion is derived, not sent. `Skip` and `Dir` derive all of it.
 /// nz bits: 0..16 luma (raster), 16 luma DC, 17/18 chroma DC, 19..23 Cb AC, 23..27 Cr AC.
 #[derive(Clone, Copy, Default)]
-struct Mb { kind: Kind, t8: bool, cbp: u8, cmode: u8, qp: u8, nz: u32, mv: [[i16; 2]; 4], mvd: [[u8; 2]; 4], i4: [u8; 16] }
+struct Mb { kind: Kind, t8: bool, cbp: u8, cmode: u8, qp: u8, nz: u32, mv: [Mv4; 2], mvd: [[[u8; 2]; 4]; 2], uses: [u8; 4], dir: u8, i4: [u8; 16] }
+type Mv4 = [[i16; 2]; 4];
 
-pub struct Config { pub width: usize, pub height: usize, pub fps: (u32, u32), pub crf: f32, pub keyint: u32, pub threads: usize, pub full_range: bool, pub matrix: u8, /// Keep every reconstructed picture (tests only; costs time).
+pub struct Config { pub width: usize, pub height: usize, pub fps: (u32, u32), pub crf: f32, pub keyint: u32, pub threads: usize, pub full_range: bool, /// Primaries, transfer and matrix as numbered by the standard (2: not said).
+    pub color: [u8; 3], /// Shape of a pixel.
+    pub sar: (u32, u32), /// Trade some size for speed.
+    pub fast: bool, /// Keep every reconstructed picture (tests only; costs time).
     pub verify: bool }
 
-/// Frames 1..=GROUP after an anchor all predict from that anchor only; the last one becomes the next anchor.
-/// The others are never referenced, so a whole group can be encoded at once.
-pub const GROUP: usize = 2;
-pub struct Encoder { cfg: Config, mbw: usize, mbh: usize, refp: Arc<Pic>, spare: Vec<Arc<Pic>>, pool: Arc<Pool>, threads: Vec<std::thread::JoinHandle<()>>, pending: VecDeque<Pending>, since_idr: u32, idr_id: u32, frame_num: u32, dist: usize, pub recon: Vec<Vec<u8>> }
+/// The last of up to GROUP frames is coded first, from the previous anchor, and becomes the next anchor. The frames between are B-frames
+/// that predict from both. Nothing depends on them, so they are coded alongside the next anchor.
+pub const GROUP: usize = 4;
+/// What the look-ahead knows about an anchor: how far to lower the quantizer of each macroblock, and where it probably moved from.
+#[derive(Default)]
+pub struct Plan { pub dq: Vec<f32>, pub hint: Vec<[i16; 2]>, pub fade: Option<Fade> }
+/// Brightness change from the reference, per plane: (weight in 1/64, offset).
+pub type Fade = [(i32, i32); 3];
+pub fn fade_table((w, o): (i32, i32)) -> [u8; 256] { std::array::from_fn(|p| (((p as i32 * w + 32) >> 6) + o).clamp(0, 255) as u8) }
+pub struct Encoder { cfg: Config, mbw: usize, mbh: usize, refp: Arc<Pic>, spare: Vec<Arc<Pic>>, pool: Arc<Pool>, threads: Vec<std::thread::JoinHandle<()>>, pending: VecDeque<Pending>, since_idr: u32, idr_id: u32, frame_num: u32, dist: usize, shown: u64, /// (display position, picture)
+    pub recon: Vec<(u64, Vec<u8>)> }
 
 /// Working memory of one slice, reused between frames.
 #[derive(Default)]
 struct Bufs { y: Vec<u8>, uv: [Vec<u8>; 2], mbs: Vec<Mb> }
 /// One slice waiting for a thread.
-struct Job { src: Arc<Yuv>, refp: Arc<Pic>, geo: Geo, done: mpsc::Sender<(usize, Vec<u8>, Bufs)>, idx: usize }
+struct Job { /// Brightness-adjusted copy of the reference luma, for the search.
+    faded: Option<Arc<Vec<u8>>>, src: Arc<Yuv>, refp: [Arc<Pic>; 2], plan: Arc<Plan>, geo: Geo, done: mpsc::Sender<(usize, Vec<u8>, Bufs)>, idx: usize }
 /// Two queues (reference frames first, because the next frames wait for them), the closed flag, spare buffers.
 #[derive(Default)]
 struct Pool { q: Mutex<(VecDeque<Job>, VecDeque<Job>, bool)>, cv: Condvar, spare: Mutex<Vec<Bufs>> }
-struct Pending { done: mpsc::Receiver<(usize, Vec<u8>, Bufs)>, slices: usize, key: bool, ready: Option<Vec<u8>> }
+struct Pending { done: mpsc::Receiver<(usize, Vec<u8>, Bufs)>, slices: usize, key: bool, show: u64, ready: Option<Vec<u8>> }
 
 impl Pool {
     fn work(&self) {
@@ -75,7 +89,8 @@ impl Pool {
 }
 impl Drop for Encoder { fn drop(&mut self) { { let mut q = self.pool.q.lock().unwrap(); q.0.clear(); q.1.clear(); q.2 = true } self.pool.cv.notify_all(); for t in self.threads.drain(..) { let _ = t.join(); } } }
 
-pub struct Packet { pub data: Vec<u8>, pub key: bool }
+/// `show`: position in display order.
+pub struct Packet { pub data: Vec<u8>, pub key: bool, pub show: u64 }
 
 fn nal(out: &mut Vec<u8>, hdr: u8, rbsp: &[u8]) {
     let at = out.len(); out.extend([0, 0, 0, 0, hdr]);
@@ -97,7 +112,7 @@ impl Encoder {
         let (l, c) = ((mbw * 16 + 2 * PAD) * (mbh * 16 + 2 * PAD), (mbw * 8 + 2 * CPAD) * (mbh * 8 + 2 * CPAD));
         let mk = || Pic { y: vec![0; l], hh: vec![0; l], hv: vec![0; l], hc: vec![0; l], u: vec![0; c], v: vec![0; c], mbs: vec![Mb::default(); mbw * mbh] };
         let pool = Arc::new(Pool::default()); let threads = (0..cfg.threads.max(1)).map(|_| { let p = pool.clone(); std::thread::spawn(move || p.work()) }).collect();
-        Encoder { mbw, mbh, refp: Arc::new(mk()), spare: (0..3).map(|_| Arc::new(mk())).collect(), pool, threads, pending: VecDeque::new(), since_idr: 0, idr_id: 0, frame_num: 0, dist: 1, recon: vec![], cfg }
+        Encoder { mbw, mbh, refp: Arc::new(mk()), spare: (0..3).map(|_| Arc::new(mk())).collect(), pool, threads, pending: VecDeque::new(), since_idr: 0, idr_id: 0, frame_num: 0, dist: 1, shown: 0, recon: vec![], cfg }
     }
 
     /// (SPS, PPS) as raw NAL units without length prefix.
@@ -106,19 +121,19 @@ impl Encoder {
         let (fs, rate) = (self.mbw * self.mbh, (self.mbw * self.mbh) as f64 * c.fps.0 as f64 / c.fps.1 as f64);
         let lvl = [(31, 3600, 108000.), (40, 8192, 245760.), (42, 8704, 522240.), (51, 36864, 983040.), (52, 36864, 2073600.)]
             .iter().find(|l| fs <= l.1 && rate <= l.2 && self.mbw.max(self.mbh).pow(2) <= 8 * l.1).map_or(62, |l| l.0);
-        b.u(8, 100); b.u(8, 0); b.u(8, lvl); b.ue(0); b.ue(1); b.ue(0); b.ue(0); b.u(1, 0); b.u(1, 0); b.ue(0); b.ue(0); b.ue(4); b.ue(1); b.u(1, 0);
+        b.u(8, 100); b.u(8, 0); b.u(8, lvl); b.ue(0); b.ue(1); b.ue(0); b.ue(0); b.u(1, 0); b.u(1, 0); b.ue(0); b.ue(0); b.ue(4); b.ue(2); b.u(1, 0);
         b.ue(self.mbw as u32 - 1); b.ue(self.mbh as u32 - 1); b.u(1, 1); b.u(1, 1);
         let (cx, cy) = ((self.mbw * 16 - c.width) as u32 / 2, (self.mbh * 16 - c.height) as u32 / 2);
         b.u(1, (cx + cy > 0) as u32); if cx + cy > 0 { b.ue(0); b.ue(cx); b.ue(0); b.ue(cy) }
         // VUI: square pixels, range + BT.601 matrix (what ffmpeg writes for JPEG input), constant frame rate.
-        b.u(1, 1); b.u(1, 1); b.u(8, 1); b.u(1, 0);
-        b.u(1, 1); b.u(3, 5); b.u(1, c.full_range as u32); b.u(1, 1); b.u(8, 2); b.u(8, 2); b.u(8, c.matrix as u32);
+        b.u(1, 1); b.u(1, 1); if c.sar.0 == c.sar.1 { b.u(8, 1) } else { b.u(8, 255); b.u(16, c.sar.0); b.u(16, c.sar.1) } b.u(1, 0);
+        b.u(1, 1); b.u(3, 5); b.u(1, c.full_range as u32); b.u(1, 1); for v in c.color { b.u(8, v as u32) }
         b.u(1, 0); b.u(1, 1); b.u(16, c.fps.1 >> 16); b.u(16, c.fps.1 & 0xffff); b.u(16, (c.fps.0 * 2) >> 16); b.u(16, (c.fps.0 * 2) & 0xffff); b.u(1, 1);
         b.u(1, 0); b.u(1, 0); b.u(1, 0);
-        b.u(1, 1); b.u(1, 1); b.ue(0); b.ue(0); b.ue(13); b.ue(11); b.ue(0); b.ue(1);
+        b.u(1, 1); b.u(1, 1); b.ue(0); b.ue(0); b.ue(13); b.ue(11); b.ue(1); b.ue(2);
         b.u(1, 1); b.align(false);
         let mut p = Bits::default();
-        p.ue(0); p.ue(0); p.u(1, 1); p.u(1, 0); p.ue(0); p.ue(0); p.ue(0); p.u(1, 0); p.u(2, 0); p.se(0); p.se(0); p.se(0); p.u(1, 1); p.u(1, 0); p.u(1, 0);
+        p.ue(0); p.ue(0); p.u(1, 1); p.u(1, 0); p.ue(0); p.ue(0); p.ue(0); p.u(1, 1); p.u(2, 2); p.se(0); p.se(0); p.se(0); p.u(1, 1); p.u(1, 0); p.u(1, 0);
         p.u(1, 1); p.u(1, 0); p.se(0); p.u(1, 1); p.align(false);
         let wrap = |h: u8, r: &[u8]| { let mut o = vec![]; nal(&mut o, h, r); o.split_off(4) };
         (wrap(0x67, &b.out), wrap(0x68, &p.out))
@@ -130,37 +145,41 @@ impl Encoder {
     pub fn cut(&mut self) { self.since_idr = 0 }
 
     /// Encode up to `room()` consecutive frames; the last one becomes the reference for the next call.
-    /// Returns the packets that are finished, in order. Frames nothing depends on may still be in progress.
-    pub fn encode(&mut self, srcs: &[Arc<Yuv>]) -> Vec<Packet> {
+    /// Returns finished packets in decoding order. Frames nothing depends on may still be in progress.
+    pub fn encode(&mut self, srcs: &[Arc<Yuv>], plan: Plan) -> Vec<Packet> {
         assert!(!srcs.is_empty() && srcs.len() <= self.room());
         let key = self.since_idr == 0 || self.since_idr >= self.cfg.keyint;
         if key { self.since_idr = 0; self.idr_id ^= 1; self.frame_num = 0 }
-        let (mbw, mbh, n) = (self.mbw, self.mbh, srcs.len());
-        let (ls, cs) = (mbw * 16 + 2 * PAD, mbw * 8 + 2 * CPAD);
-        // Enough slices to keep every thread busy, no more: each slice costs a little compression.
-        let nsl = (self.cfg.threads * 2).div_ceil(n).min(if n == GROUP { self.cfg.threads.div_ceil(2) } else { self.cfg.threads }).clamp(1, mbh.div_ceil(8));
-        // The reference frame is what the next frames wait for, so it is spread over all threads.
-        let nsa = self.cfg.threads.clamp(1, mbh.div_ceil(8));
-        let split = |k: usize| -> Vec<usize> { (0..=k).map(|i| i * mbh / k).collect() }; let (bounds, abounds) = (split(nsl), split(nsa));
-        for (f, src) in srcs.iter().enumerate() {
-            let anchor = f + 1 == n; let (nsl, bounds) = if anchor { (nsa, &abounds) } else { (nsl, &bounds) }; let (tx, rx) = mpsc::channel();
-            let qp0 = (self.cfg.crf + if key { QI } else if anchor { QA } else { QD }).clamp(1., 51.);
-            { let mut q = self.pool.q.lock().unwrap(); for i in 0..nsl {
-                let geo = Geo { intra: key, anchor, filter: anchor || self.cfg.verify, tscale: (((f + 1) * 256) / self.dist) as i32, mbw, mbh, my0: bounds[i], rows: bounds[i + 1] - bounds[i], ls, cs, poc: (self.since_idr + f as u32) * 2 & 255, frame_num: self.frame_num & 15, idr_id: self.idr_id, qp0 };
-                let j = Job { src: src.clone(), refp: self.refp.clone(), geo, done: tx.clone(), idx: i }; if anchor { q.0.push_back(j) } else { q.1.push_back(j) }
-            } }
-            self.pool.cv.notify_all(); self.pending.push_back(Pending { done: rx, slices: nsl, key, ready: None });
-        }
-        // Only the reference frame has to be waited for.
-        let mut p = self.pending.pop_back().unwrap(); let at = self.spare.iter_mut().position(|a| Arc::get_mut(a).is_some());
+        let (mbw, mbh, n) = (self.mbw, self.mbh, srcs.len()); let (ls, cs) = (mbw * 16 + 2 * PAD, mbw * 8 + 2 * CPAD);
+        // The anchor is what the next frames wait for, so it is spread over all threads. Each slice costs a little compression.
+        let nsa = self.cfg.threads.clamp(1, mbh.div_ceil(8)); let nsb = self.cfg.threads.div_ceil(2).clamp(1, mbh.div_ceil(8));
+        let split = |k: usize| -> Vec<usize> { (0..=k).map(|i| i * mbh / k).collect() }; let (abounds, bbounds) = (split(nsa), split(nsb));
+        let mut p = self.submit(&srcs[n - 1], [self.refp.clone(), self.refp.clone()], Arc::new(plan), n - 1, n, key, true, &abounds);
+        let at = self.spare.iter_mut().position(|a| Arc::get_mut(a).is_some());
         let mut next = match at { Some(i) => self.spare.swap_remove(i), None => Arc::new(Pic { y: vec![0; self.refp.y.len()], hh: vec![0; self.refp.y.len()], hv: vec![0; self.refp.y.len()], hc: vec![0; self.refp.y.len()], u: vec![0; self.refp.u.len()], v: vec![0; self.refp.u.len()], mbs: vec![Mb::default(); mbw * mbh] }) };
-        let pic = Arc::get_mut(&mut next).unwrap(); p.collect(&self.pool, &abounds, Some(&mut *pic), (mbw, ls, cs)); finish_ref(pic, mbw * 16, mbh * 16); self.pending.push_back(p);
-        self.spare.push(std::mem::replace(&mut self.refp, next)); self.dist = n;
-        self.since_idr += n as u32; self.frame_num += 1;
-        if self.cfg.verify { let k = self.pending.len(); for i in k - n..k {
-            let r = if i + 1 == k { self.crop(&self.refp) } else { let mut t = Pic { y: vec![0; self.refp.y.len()], u: vec![0; self.refp.u.len()], v: vec![0; self.refp.u.len()], mbs: self.refp.mbs.clone(), ..Default::default() }; self.pending[i].collect(&self.pool, &bounds, Some(&mut t), (mbw, ls, cs)); self.crop(&t) };
-            self.recon.push(r) } }
+        let pic = Arc::get_mut(&mut next).unwrap(); p.collect(&self.pool, &abounds, Some(&mut *pic), (mbw, ls, cs)); finish_ref(pic, mbw * 16, mbh * 16);
+        if self.cfg.verify { let c = self.crop(&next); self.recon.push((p.show, c)) } self.pending.push_back(p);
+        let prev = std::mem::replace(&mut self.refp, next); self.frame_num += 1; let none = Arc::new(Plan::default());
+        for f in 0..n - 1 {
+            let mut p = self.submit(&srcs[f], [prev.clone(), self.refp.clone()], none.clone(), f, n, false, false, &bbounds);
+            if self.cfg.verify { let mut t = Pic { y: vec![0; self.refp.y.len()], u: vec![0; self.refp.u.len()], v: vec![0; self.refp.u.len()], mbs: self.refp.mbs.clone(), ..Default::default() }; p.collect(&self.pool, &bbounds, Some(&mut t), (mbw, ls, cs)); let c = self.crop(&t); self.recon.push((p.show, c)) }
+            self.pending.push_back(p);
+        }
+        self.spare.push(prev); self.dist = n; self.since_idr += n as u32; self.shown += n as u64;
         self.take(2 * GROUP)
+    }
+    /// Queue the slices of frame `f` of a group of `n`.
+    fn submit(&self, src: &Arc<Yuv>, refp: [Arc<Pic>; 2], plan: Arc<Plan>, f: usize, n: usize, key: bool, anchor: bool, bounds: &[usize]) -> Pending {
+        let (mbw, mbh) = (self.mbw, self.mbh); let (tx, rx) = mpsc::channel(); let slices = bounds.len() - 1;
+        let qp0 = (self.cfg.crf + if key { QI } else if anchor { QA } else { QD }).clamp(1., 51.);
+        let faded = plan.fade.filter(|_| anchor && !key).map(|w| { let t = fade_table(w[0]); Arc::new(refp[0].y.iter().map(|&v| t[v as usize]).collect::<Vec<u8>>()) });
+        { let mut q = self.pool.q.lock().unwrap(); for i in 0..slices {
+            let tscale = if anchor { [(n * 256 / self.dist) as i32, 0] } else { [((f + 1) * 256 / n) as i32, (f + 1) as i32 * 256 / n as i32 - 256] };
+            let td = (16384 + n as i32) / (2 * n as i32); let late = if anchor { 32 } else { ((2 * (f as i32 + 1) * td + 32) >> 6).clamp(-1024, 1023) >> 2 };
+            let geo = Geo { late, fast: self.cfg.fast, intra: key, anchor, filter: anchor || self.cfg.verify, tscale, mbw, mbh, my0: bounds[i], rows: bounds[i + 1] - bounds[i], ls: mbw * 16 + 2 * PAD, cs: mbw * 8 + 2 * CPAD, poc: (self.since_idr + f as u32) * 2 & 255, frame_num: self.frame_num & 15, idr_id: self.idr_id, qp0 };
+            let j = Job { faded: faded.clone(), src: src.clone(), refp: refp.clone(), plan: plan.clone(), geo, done: tx.clone(), idx: i }; if anchor { q.0.push_back(j) } else { q.1.push_back(j) }
+        } }
+        self.pool.cv.notify_all(); Pending { done: rx, slices, key, show: self.shown + f as u64, ready: None }
     }
     /// The packets still in progress.
     pub fn finish(&mut self) -> Vec<Packet> { self.take(0) }
@@ -169,7 +188,7 @@ impl Encoder {
         let mut out = vec![];
         while let Some(p) = self.pending.front_mut() {
             if p.ready.is_none() { if self.pending.len() <= keep { break } self.pending[0].collect(&self.pool, &[], None, (0, 0, 0)) }
-            let p = self.pending.pop_front().unwrap(); out.push(Packet { data: p.ready.unwrap(), key: p.key });
+            let p = self.pending.pop_front().unwrap(); out.push(Packet { data: p.ready.unwrap(), key: p.key, show: p.show });
         }
         out
     }
@@ -233,8 +252,9 @@ fn hpel(y: &[u8], st: usize, w: usize, row0: usize, rows: usize, hh: &mut [u8], 
 
 /// Position and frame-level settings of a slice.
 #[derive(Clone, Copy)]
-struct Geo { intra: bool, anchor: bool, filter: bool, tscale: i32, poc: u32, frame_num: u32, idr_id: u32, mbw: usize, mbh: usize, my0: usize, rows: usize, ls: usize, cs: usize, qp0: f32 }
-struct Slice<'a> { g: Geo, src: &'a Yuv, refp: &'a Pic, y: &'a mut [u8], uv: [&'a mut [u8]; 2], mbs: &'a mut [Mb], old: &'a [Mb], last_qp: i32, last_dqp: bool, cabac: Cabac }
+struct Geo { fast: bool, intra: bool, anchor: bool, filter: bool, tscale: [i32; 2], /// Weight of the later picture in averages, in 1/64.
+    late: i32, poc: u32, frame_num: u32, idr_id: u32, mbw: usize, mbh: usize, my0: usize, rows: usize, ls: usize, cs: usize, qp0: f32 }
+struct Slice<'a> { g: Geo, src: &'a Yuv, refp: [&'a Pic; 2], fade: Option<Box<[[u8; 256]; 3]>>, faded: Option<&'a [u8]>, plan: &'a Plan, y: &'a mut [u8], uv: [&'a mut [u8]; 2], mbs: &'a mut [Mb], old: &'a [Mb], last_qp: i32, last_dqp: bool, cabac: Cabac }
 impl std::ops::Deref for Slice<'_> { type Target = Geo; #[inline(always)] fn deref(&self) -> &Geo { &self.g } }
 
 /// Coded levels of one macroblock.
@@ -246,19 +266,23 @@ fn mv_bits(d: i32) -> u32 { if d == 0 { 1 } else { 2 * (32 - d.unsigned_abs().le
 impl<'a> Slice<'a> {
     fn new(j: &'a Job, b: &'a mut Bufs) -> Self {
         let g = j.geo; let q = g.qp0.round() as i32; let [u, v] = &mut b.uv;
-        Slice { g, src: &j.src, refp: &j.refp, y: &mut b.y, uv: [u, v], mbs: &mut b.mbs, old: &j.refp.mbs[g.my0 * g.mbw..], last_qp: q, last_dqp: false, cabac: Cabac::new(q, g.intra) }
+        Slice { g, src: &j.src, refp: [&j.refp[0], &j.refp[1]], fade: j.faded.as_ref().and(j.plan.fade).map(|w| Box::new(w.map(fade_table))), faded: j.faded.as_ref().map(|v| &v[..]), plan: &j.plan, y: &mut b.y, uv: [u, v], mbs: &mut b.mbs, old: &j.refp[1].mbs[g.my0 * g.mbw..], last_qp: q, last_dqp: false, cabac: Cabac::new(q, g.intra) }
     }
     fn run(mut self) -> Vec<u8> {
         let total = self.rows * self.mbw;
         for i in 0..total {
-            self.macroblock(i % self.mbw, i / self.mbw);
+            if self.intra || self.anchor { self.macroblock(i % self.mbw, i / self.mbw) } else { self.macroblock_b(i % self.mbw, i / self.mbw) }
             if i + 1 < total { self.cabac.term0() }
         }
         if self.filter { self.deblock() }
         let mut b = Bits::default();
-        b.ue((self.my0 * self.mbw) as u32); b.ue(if self.intra { 7 } else { 5 }); b.ue(0); b.u(4, self.frame_num);
+        b.ue((self.my0 * self.mbw) as u32); b.ue(if self.intra { 7 } else if self.anchor { 5 } else { 6 }); b.ue(0); b.u(4, self.frame_num);
         if self.intra { b.ue(self.idr_id) } b.u(8, self.poc);
-        if self.intra { b.u(2, 0) } else { b.u(1, 0); b.u(1, 0); if self.anchor { b.u(1, 0) } b.ue(0) }
+        if self.intra { b.u(2, 0) } else if self.anchor {
+            b.u(1, 0); b.u(1, 0); b.ue(6); b.ue(6);
+            match self.fade.as_ref().and(self.plan.fade) { None => b.u(2, 0), Some(w) => { b.u(1, 1); b.se(w[0].0); b.se(w[0].1); b.u(1, 1); for k in 1..3 { b.se(w[k].0); b.se(w[k].1) } } }
+            b.u(1, 0); b.ue(0)
+        } else { b.u(1, 1); b.u(1, 0); b.u(1, 0); b.u(1, 0); b.ue(0) }
         b.se(self.qp0.round() as i32 - 26); b.ue(2); b.se(0); b.se(0); b.align(true);
         let mut out = b.out; out.extend(self.cabac.finish());
         let mut n = vec![]; nal(&mut n, if self.g.intra { 0x65 } else if self.g.anchor { 0x41 } else { 0x01 }, &out); n
@@ -268,38 +292,48 @@ impl<'a> Slice<'a> {
     fn pick_qp(&self, mx: usize, my: usize) -> i32 {
         let w = self.src.w; let my = self.my0 + my; let c = (my * 8) * w / 2 + mx * 8;
         let e = variance(&self.src.y[my * 16 * w + mx * 16..], w, 16) + variance(&self.src.u[c..], w / 2, 8) + variance(&self.src.v[c..], w / 2, 8);
-        (self.qp0 + AQ * ((e.max(1) as f32).log2() - AQ_MID)).round().clamp(self.qp0 - 10., self.qp0 + 6.).clamp(1., 51.) as i32
+        let aq = (AQ * ((e.max(1) as f32).log2() - AQ_MID)).clamp(-10., 6.);
+        (self.qp0 + aq - self.plan.dq.get(my * self.mbw + mx).map_or(0., |v| v.min(14.))).round().clamp(1., 51.) as i32
     }
 
     // ---- motion vector prediction -------------------------------------------------
-    /// Reference state of an 8x8 block: None = unavailable, Some((is_inter, mv)).
-    fn nb(&self, mx: isize, my: isize, b: usize) -> Option<(bool, [i16; 2])> {
+    /// Motion state of an 8x8 block in list `l`: None = unavailable, Some((uses the list, mv)).
+    fn nb(&self, l: usize, mx: isize, my: isize, b: usize) -> Option<(bool, [i16; 2])> {
         if mx < 0 || my < 0 || mx >= self.mbw as isize { return None }
-        let m = &self.mbs[my as usize * self.mbw + mx as usize];
-        Some(if m.kind.intra() { (false, [0; 2]) } else { (true, m.mv[b]) })
+        let m = &self.mbs[my as usize * self.mbw + mx as usize]; Some((m.uses[b] >> l & 1 != 0, m.mv[l][b]))
     }
-    /// `b`: 0..4 = 8x8 block, 4 = whole macroblock. `cur` holds the vectors already chosen here.
-    fn mvp(&self, mx: usize, my: usize, b: usize, cur: &[[i16; 2]; 4]) -> [i16; 2] {
-        let (x, y) = (mx as isize, my as isize); let c = |i: usize| Some((true, cur[i]));
+    /// The neighbours A, B, C (or D) that predict a block. `b`: 0..4 = 8x8 block, 4 = whole macroblock. `m` holds what is already chosen here.
+    #[inline(always)]
+    fn around(&self, l: usize, mx: usize, my: usize, b: usize, m: &Mb) -> [Option<(bool, [i16; 2])>; 3] {
+        let (x, y) = (mx as isize, my as isize); let c = |i: usize| Some((m.uses[i] >> l & 1 != 0, m.mv[l][i])); let nb = |x, y, b| self.nb(l, x, y, b);
         let (a, bb, cc, d) = match b {
-            0 => (self.nb(x - 1, y, 1), self.nb(x, y - 1, 2), self.nb(x, y - 1, 3), self.nb(x - 1, y - 1, 3)),
-            1 => (c(0), self.nb(x, y - 1, 3), self.nb(x + 1, y - 1, 2), self.nb(x, y - 1, 2)),
-            2 => (self.nb(x - 1, y, 3), c(0), c(1), self.nb(x - 1, y, 1)),
+            0 => (nb(x - 1, y, 1), nb(x, y - 1, 2), nb(x, y - 1, 3), nb(x - 1, y - 1, 3)),
+            1 => (c(0), nb(x, y - 1, 3), nb(x + 1, y - 1, 2), nb(x, y - 1, 2)),
+            2 => (nb(x - 1, y, 3), c(0), c(1), nb(x - 1, y, 1)),
             3 => (c(2), c(1), None, c(0)),
-            _ => (self.nb(x - 1, y, 1), self.nb(x, y - 1, 2), self.nb(x + 1, y - 1, 2), self.nb(x - 1, y - 1, 3)),
+            _ => (nb(x - 1, y, 1), nb(x, y - 1, 2), nb(x + 1, y - 1, 2), nb(x - 1, y - 1, 3)),
         };
-        let cc = cc.or(d);
+        [a, bb, cc.or(d)]
+    }
+    fn mvp(&self, l: usize, mx: usize, my: usize, b: usize, m: &Mb) -> [i16; 2] {
+        let [a, bb, cc] = self.around(l, mx, my, b, m);
         if bb.is_none() && cc.is_none() { if let Some((_, m)) = a { return m } }
         let v = [a, bb, cc].map(|n| n.unwrap_or((false, [0; 2])));
-        let inter: Vec3 = v.map(|n| n.0);
-        if inter.iter().filter(|&&i| i).count() == 1 { return v.iter().find(|n| n.0).unwrap().1 }
+        if v.iter().filter(|n| n.0).count() == 1 { return v.iter().find(|n| n.0).unwrap().1 }
         let med = |i: usize| { let (a, b, c) = (v[0].1[i], v[1].1[i], v[2].1[i]); a.max(b).min(a.min(b).max(c)) };
         [med(0), med(1)]
     }
     fn skip_mv(&self, mx: usize, my: usize, mvp: [i16; 2]) -> [i16; 2] {
-        match (self.nb(mx as isize - 1, my as isize, 1), self.nb(mx as isize, my as isize - 1, 2)) {
+        match (self.nb(0, mx as isize - 1, my as isize, 1), self.nb(0, mx as isize, my as isize - 1, 2)) {
             (None, _) | (_, None) | (Some((true, [0, 0])), _) | (_, Some((true, [0, 0]))) => [0; 2], _ => mvp,
         }
+    }
+    /// Derived motion of a B macroblock (spatial direct): the neighbours' lists and median vectors, zero where the later anchor stood still.
+    fn direct(&self, mx: usize, my: usize, m: &mut Mb) {
+        let mut uses = 0; let e = Mb::default(); let mut mv = [[0i16; 2]; 2];
+        for l in 0..2 { if self.around(l, mx, my, 4, &e).iter().any(|n| n.is_some_and(|n| n.0)) { uses |= 1 << l; mv[l] = self.mvp(l, mx, my, 4, &e) } }
+        if uses == 0 { uses = 3 } m.uses = [uses; 4]; let c = &self.old[my * self.mbw + mx];
+        for b in 0..4 { let still = !c.kind.intra() && c.mv[0][b].iter().all(|v| v.abs() <= 1); for l in 0..2 { m.mv[l][b] = if still { [0; 2] } else { mv[l] } } }
     }
     /// Is the block (macroblock position, full macroblock size) inside the padded reference?
     fn mv_ok(&self, mx: usize, my: usize, mv: [i16; 2]) -> bool {
@@ -310,49 +344,63 @@ impl<'a> Slice<'a> {
     // ---- motion compensation ------------------------------------------------------
     /// Luma prediction for the block at luma (px, py). Whole- and half-pel positions borrow the plane directly.
     #[inline(always)]
-    fn luma<'b>(&'b self, px: usize, py: usize, mv: [i16; 2], w: usize, h: usize, buf: &'b mut [u8; 256]) -> (&'b [u8], usize) {
+    fn luma<'b>(&'b self, l: usize, px: usize, py: usize, mv: [i16; 2], w: usize, h: usize, buf: &'b mut [u8; 256]) -> (&'b [u8], usize) {
         const R0: [u8; 16] = [0, 1, 1, 1, 0, 1, 1, 1, 2, 3, 3, 3, 0, 1, 1, 1];
         const R1: [u8; 16] = [0, 0, 1, 0, 2, 2, 3, 2, 2, 2, 3, 2, 2, 2, 3, 2];
-        let r = self.refp; let pl = |i: u8| match i { 0 => &r.y, 1 => &r.hh, 2 => &r.hv, _ => &r.hc };
+        let r = self.refp[l]; let pl = |i: u8| match i { 0 => &r.y, 1 => &r.hh, 2 => &r.hv, _ => &r.hc };
         let (fx, fy) = (mv[0] & 3, mv[1] & 3); let q = (fy * 4 + fx) as usize;
         let o = ((py + PAD) as isize + (mv[1] >> 2) as isize) as usize * self.ls + ((px + PAD) as isize + (mv[0] >> 2) as isize) as usize;
         let a = &pl(R0[q])[o + (fy == 3) as usize * self.ls..];
-        if q & 5 == 0 { return (a, self.ls) }
+        if q & 5 == 0 { let Some(t) = &self.fade else { return (a, self.ls) }; for y in 0..h { for x in 0..w { buf[y * 16 + x] = t[0][a[y * self.ls + x] as usize] } } return (buf, 16) }
         let b = &pl(R1[q])[o + (fx == 3) as usize..];
         for y in 0..h {
             let (a, b, d) = (&a[y * self.ls..][..w], &b[y * self.ls..][..w], &mut buf[y * 16..][..w]);
             for x in 0..w { d[x] = ((a[x] as u16 + b[x] as u16 + 1) >> 1) as u8 }
+            if let Some(t) = &self.fade { for d in d { *d = t[0][*d as usize] } }
         }
         (buf, 16)
     }
-    fn chroma(&self, px: usize, py: usize, mv: [i16; 2], n: usize, out: &mut [[u8; 64]; 2], at: usize) {
-        if n == 8 { self.chroma_n::<8>(px, py, mv, out, at) } else { self.chroma_n::<4>(px, py, mv, out, at) }
+    fn chroma(&self, l: usize, px: usize, py: usize, mv: [i16; 2], n: usize, out: &mut [[u8; 64]; 2], at: usize) {
+        if n == 8 { self.chroma_n::<8>(l, px, py, mv, out, at) } else { self.chroma_n::<4>(l, px, py, mv, out, at) }
     }
-    fn chroma_n<const N: usize>(&self, px: usize, py: usize, mv: [i16; 2], out: &mut [[u8; 64]; 2], at: usize) {
+    /// Prediction of a whole macroblock from its vectors, averaged where it uses both lists.
+    fn predict(&self, mx: usize, my: usize, m: &Mb, pred: &mut [u8; 256], puv: &mut [[u8; 64]; 2]) {
+        if m.uses == [m.uses[0]; 4] && m.mv.iter().all(|v| *v == [v[0]; 4]) { self.predict_part(mx, my, m, 0, 16, pred, puv) } else { for b in 0..4 { self.predict_part(mx, my, m, b, 8, pred, puv) } }
+    }
+    fn predict_part(&self, mx: usize, my: usize, m: &Mb, b: usize, n: usize, pred: &mut [u8; 256], puv: &mut [[u8; 64]; 2]) {
+        let (x, y) = (b & 1, b >> 1); let (px, py) = (mx * 16 + x * 8, (self.my0 + my) * 16 + y * 8); let (o, oc) = (y * 128 + x * 8, y * 32 + x * 4); let u = m.uses[b]; let l = (u & 1 == 0) as usize;
+        let mut t = [0; 256]; let (p, st) = self.luma(l, px, py, m.mv[l][b], n, n, &mut t); copy(&mut pred[o..], 16, p, st, n, n); self.chroma(l, px / 2, py / 2, m.mv[l][b], n / 2, puv, oc);
+        if u == 3 {
+            let mut t = [0; 256]; let (p, st) = self.luma(1, px, py, m.mv[1][b], n, n, &mut t); blend(self.late, &mut pred[o..], 16, p, st, n, n);
+            let mut t = [[0; 64]; 2]; self.chroma(1, px / 2, py / 2, m.mv[1][b], n / 2, &mut t, oc); for k in 0..2 { blend(self.late, &mut puv[k][oc..], 8, &t[k][oc..], 8, n / 2, n / 2) }
+        }
+    }
+    fn chroma_n<const N: usize>(&self, l: usize, px: usize, py: usize, mv: [i16; 2], out: &mut [[u8; 64]; 2], at: usize) {
         let (fx, fy) = ((mv[0] & 7) as u16, (mv[1] & 7) as u16);
         let o = ((py + CPAD) as isize + (mv[1] >> 3) as isize) as usize * self.cs + ((px + CPAD) as isize + (mv[0] >> 3) as isize) as usize;
         let (a, b, c, d) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
-        for (p, out) in [&self.refp.u, &self.refp.v].into_iter().zip(out) { for y in 0..N {
+        for (k, (p, out)) in [&self.refp[l].u, &self.refp[l].v].into_iter().zip(out).enumerate() { for y in 0..N {
             let (r, s) = (&p[o + y * self.cs..][..N + 1], &p[o + (y + 1) * self.cs..][..N + 1]); let t = &mut out[at + y * 8..][..N];
-            if fx | fy == 0 { t.copy_from_slice(&r[..N]); continue }
-            for x in 0..N { t[x] = ((a * r[x] as u16 + b * r[x + 1] as u16 + c * s[x] as u16 + d * s[x + 1] as u16 + 32) >> 6) as u8 }
+            if fx | fy == 0 { t.copy_from_slice(&r[..N]) } else { for x in 0..N { t[x] = ((a * r[x] as u16 + b * r[x + 1] as u16 + c * s[x] as u16 + d * s[x + 1] as u16 + 32) >> 6) as u8 } }
+            if let Some(w) = &self.fade { for t in t { *t = w[k + 1][*t as usize] } }
         } }
     }
 
     /// Motion search around the best candidate. Returns (mv, SATD + rate cost).
-    fn search(&self, mx: usize, my: usize, bx: usize, by: usize, w: usize, mvp: [i16; 2], cands: &[[i16; 2]], lam: u32) -> ([i16; 2], u32) {
+    fn search(&self, l: usize, mx: usize, my: usize, bx: usize, by: usize, w: usize, mvp: [i16; 2], cands: &[[i16; 2]], lam: u32) -> ([i16; 2], u32) {
         let (px, py) = (mx * 16 + bx, (self.my0 + my) * 16 + by); let sw = self.src.w; let src = &self.src.y[py * sw + px..];
+        let plane = self.faded.unwrap_or(&self.refp[l].y);
         let rate = |m: [i16; 2]| (lam * (mv_bits((m[0] - mvp[0]) as i32) + mv_bits((m[1] - mvp[1]) as i32))) >> 4;
         let full = |m: [i16; 2]| { if !self.mv_ok(mx, my, m) { return u32::MAX }
             let o = ((py + PAD) as isize + (m[1] >> 2) as isize) as usize * self.ls + ((px + PAD) as isize + (m[0] >> 2) as isize) as usize;
-            sad(src, sw, &self.refp.y[o..], self.ls, w, w) + rate(m) };
+            sad(src, sw, &plane[o..], self.ls, w, w) + rate(m) };
         let mut best = ([0i16; 2], full([0; 2]));
         let mut seen = [[0i16; 2]; 8]; let mut ns = 1;
         for c in cands { let m = [(c[0] + 2) & !3, (c[1] + 2) & !3];
             if seen[..ns].contains(&m) { continue } if ns < 8 { seen[ns] = m; ns += 1 }
             let k = full(m); if k < best.1 { best = (m, k) } }
         let area = (w * w) as f32 / 256.; let lim = |k: f32| (k * area * lam as f32) as u32;
-        let rough = best.1 > lim(K_SEARCH);
+        let rough = best.1 > lim(K_SEARCH[self.fast as usize]);
         if rough { for _ in 0..12 {
             let c = best.0;
             for d in [[-8, 0], [-4, -8], [4, -8], [8, 0], [4, 8], [-4, 8]] { let m = [c[0] + d[0], c[1] + d[1]]; let k = full(m); if k < best.1 { best = (m, k) } }
@@ -362,10 +410,10 @@ impl<'a> Slice<'a> {
         if rough { for d in [[-4, 0], [4, 0], [0, -4], [0, 4], [-4, -4], [4, -4], [-4, 4], [4, 4]] { let m = [c[0] + d[0], c[1] + d[1]]; let k = full(m); if k < best.1 { best = (m, k) } } }
         let mut buf = [0; 256];
         let mut sub = |m: [i16; 2]| { if !self.mv_ok(mx, my, m) { return u32::MAX }
-            let (p, st) = self.luma(px, py, m, w, w, &mut buf); satd(src, sw, p, st, w, w) + rate(m) };
+            let (p, st) = self.luma(l, px, py, m, w, w, &mut buf); satd(src, sw, p, st, w, w) + rate(m) };
         best.1 = sub(best.0);
         if self.mv_ok(mx, my, mvp) && mvp != best.0 { let k = sub(mvp); if k < best.1 { best = (mvp, k) } }
-        if best.1 <= lim(K_SUB) { return best }
+        if best.1 <= lim(K_SEARCH[self.fast as usize]) { return best }
         for (step, iters) in [(2, 1), (1, 2)] { for _ in 0..iters {
             let c = best.0;
             for d in [[-step, 0], [step, 0], [0, -step], [0, step]] { let m = [c[0] + d[0], c[1] + d[1]]; let k = sub(m); if k < best.1 { best = (m, k) } }
@@ -483,8 +531,7 @@ impl<'a> Slice<'a> {
         let (so, sc) = (py * 16 * sw + mx * 16, py * 8 * (sw / 2) + mx * 8);
         let (o, oc) = (my * 16 * ls + PAD + mx * 16, my * 8 * cs + CPAD + mx * 8);
         let src = self.src; let sy = &src.y[so..]; let suv = [&src.u[sc..], &src.v[sc..]];
-        let qp = self.pick_qp(mx, my); let lam = (4. * 2f32.powf(qp as f32 / 6.)) as u32; // 1/16 units
-        let lam2 = 0.9 * 2f32.powf((qp - 12) as f32 / 3.);
+        let qp = self.pick_qp(mx, my); let lam = lambda(qp); let lam2 = lambda2(qp);
         let mut m = Mb { qp: qp as u8, ..Default::default() };
         let mut lev = Lev { y: [[0; 16]; 16], ydc: [0; 16], c: [[0; 16]; 16], cdc: [[0; 4]; 2] };
         let (mut pred, mut puv) = ([0u8; 256], [[0u8; 64]; 2]);
@@ -492,82 +539,140 @@ impl<'a> Slice<'a> {
         let mut inter = f32::MAX; let mut satd_inter = u32::MAX; let mut c16 = (u32::MAX, 2);
         if self.intra { c16 = self.intra16(mx, my, o, sy, 4) }
         if !self.intra {
-            let mvp = self.mvp(mx, my, 4, &m.mv); let smv = self.skip_mv(mx, my, mvp); let mut coded = None; let mut skip = f32::MAX;
+            m.uses = [1; 4]; let mvp = self.mvp(0, mx, my, 4, &m); let smv = self.skip_mv(mx, my, mvp); let mut coded = None; let mut skip = f32::MAX;
             if self.mv_ok(mx, my, smv) {
-                let mut t = [0; 256]; let (p, st) = self.luma(mx * 16, py * 16, smv, 16, 16, &mut t);
+                let mut t = [0; 256]; let (p, st) = self.luma(0, mx * 16, py * 16, smv, 16, 16, &mut t);
                 let d = sad(sy, sw, p, st, 16, 16);
-                if d < 100 + (80. * 2f32.powf(qp as f32 / 6.)) as u32 {
+                if d < 100 + (40. * 2f32.powf(qp as f32 / 6.)) as u32 {
                     copy(&mut pred, 16, p, st, 16, 16);
-                    self.chroma(mx * 8, py * 8, smv, 8, &mut puv, 0);
-                    skip = (ssd(sy, sw, &pred, 16, 16, 16, peak(qp)) + ssd(suv[0], sw / 2, &puv[0], 8, 8, 8, peak(qp)) + ssd(suv[1], sw / 2, &puv[1], 8, 8, 8, peak(qp))) as f32 + lam2;
+                    self.chroma(0, mx * 8, py * 8, smv, 8, &mut puv, 0);
+                    skip = (ssd(sy, sw, &pred, 16, 16, 16) + ssd(suv[0], sw / 2, &puv[0], 8, 8, 8) + ssd(suv[1], sw / 2, &puv[1], 8, 8, 8)) as f32 + lam2;
                     if skip < 150. * lam2 { self.code_inter(sy, suv, &pred, &puv, qp, &mut m, &mut lev); coded = Some(smv); }
                     if coded.is_some() && m.cbp == 0 && skip < 150. * lam2 {
                         copy(&mut self.y[o..], ls, &pred, 16, 16, 16); for k in 0..2 { copy(&mut self.uv[k][oc..], cs, &puv[k], 8, 8, 8) }
-                        return self.put_skip(mx, my, m, smv);
+                        m.mv[0] = [smv; 4]; return self.put_skip(mx, my, m);
                     }
                 }
             }
-            // Flat blocks hold little but grain, which is new in every frame: a smooth intra prediction beats copying old grain.
-            let i16 = self.intra16(mx, my, o, sy, 3); c16 = i16; let i16 = i16.0;
-            let still = skip < f32::MAX && (i16 as f32) < 300. * lam as f32 && i16 < satd(sy, sw, &pred, 16, 16, 16);
-            if still { satd_inter = i16 * 2; m.t8 = false; m.cbp = 0; m.nz = 0; m.mv = [smv; 4]; inter = skip; copy(&mut self.y[o..], ls, &pred, 16, 16, 16); for k in 0..2 { copy(&mut self.uv[k][oc..], cs, &puv[k], 8, 8, 8) } } else {
+            c16 = self.intra16(mx, my, o, sy, 3);
             let (spred, spuv) = (pred, puv);
-            let sc = |v: [i16; 2]| v.map(|x| ((x as i32 * self.tscale) >> 8) as i16);
-            let mut cands = [mvp, sc(self.old[i].mv[0]), sc(self.old[i].mv[3]), smv, mvp];
-            if mx > 0 { cands[4] = self.mbs[i - 1].mv[1] } if my > 0 { cands[3] = self.mbs[i - self.mbw].mv[2] }
-            let (mv, c) = self.search(mx, my, 0, 0, 16, mvp, &cands, lam);
-            m.kind = Kind::P16; m.mv = [mv; 4]; satd_inter = c + (lam >> 4);
-            let flat = skip < f32::MAX && c > i16;
-            if c as f32 > 10. * lam as f32 && !flat {
-                let mut mvs = m.mv; let mut tot = (lam * 6) >> 4;
+            let sc = |v: [i16; 2]| v.map(|x| ((x as i32 * self.tscale[0]) >> 8) as i16);
+            let mut cands = [mvp, sc(self.old[i].mv[0][0]), sc(self.old[i].mv[0][3]), smv, mvp, self.plan.hint.get(i + self.my0 * self.mbw).copied().unwrap_or(mvp)];
+            if mx > 0 { cands[4] = self.mbs[i - 1].mv[0][1] } if my > 0 { cands[3] = self.mbs[i - self.mbw].mv[0][2] }
+            let (mv, c) = self.search(0, mx, my, 0, 0, 16, mvp, &cands, lam);
+            m.kind = Kind::P16; m.mv[0] = [mv; 4]; satd_inter = c + (lam >> 4);
+            if c as f32 > 4. * lam as f32 {
+                let mut t = m; let mut tot = (lam * 6) >> 4;
                 for b in 0..4 {
-                    let p = self.mvp(mx, my, b, &mvs); let prev = if b > 0 { mvs[b - 1] } else { mv };
-                    let (v, c) = self.search(mx, my, (b & 1) * 8, (b >> 1) * 8, 8, p, &[mv, p, prev], lam);
-                    mvs[b] = v; tot += c; if tot >= satd_inter { break }
+                    let p = self.mvp(0, mx, my, b, &t); let prev = if b > 0 { t.mv[0][b - 1] } else { mv };
+                    let (v, c) = self.search(0, mx, my, (b & 1) * 8, (b >> 1) * 8, 8, p, &[mv, p, prev], lam);
+                    t.mv[0][b] = v; tot += c; if tot >= satd_inter { break }
                 }
-                if tot < satd_inter { satd_inter = tot; m.kind = Kind::P8; m.mv = mvs }
+                if tot < satd_inter { satd_inter = tot; m.kind = Kind::P8; m.mv = t.mv }
             }
-            if !flat {
             if !(m.kind == Kind::P16 && coded == Some(mv)) {
-                if m.kind == Kind::P16 {
-                    let mut t = [0; 256]; let (p, st) = self.luma(mx * 16, py * 16, mv, 16, 16, &mut t); copy(&mut pred, 16, p, st, 16, 16);
-                    self.chroma(mx * 8, py * 8, mv, 8, &mut puv, 0);
-                } else { for b in 0..4 { let (x, y) = (b & 1, b >> 1);
-                    let mut t = [0; 256]; let (p, st) = self.luma(mx * 16 + x * 8, py * 16 + y * 8, m.mv[b], 8, 8, &mut t); copy(&mut pred[y * 128 + x * 8..], 16, p, st, 8, 8);
-                    self.chroma(mx * 8 + x * 4, py * 8 + y * 4, m.mv[b], 4, &mut puv, y * 32 + x * 4);
-                } }
+                self.predict(mx, my, &m, &mut pred, &mut puv);
                 self.code_inter(sy, suv, &pred, &puv, qp, &mut m, &mut lev);
             }
-            self.recon_inter(o, oc, &pred, &puv, qp, &m, &lev);
+            self.recon_inter(o, oc, &pred, &puv, qp, &m, &lev); self.prune(o, sy, &pred, qp, &mut m, &lev);
             let mvb: u32 = if m.kind == Kind::P16 { mv_bits((mv[0] - mvp[0]) as i32) + mv_bits((mv[1] - mvp[1]) as i32) } else { 20 };
-            inter = self.err(sy, suv, sw, o, oc, qp) + lam2 * (bits(&m, &lev) + 3. + mvb as f32);
-            }
+            inter = self.err(sy, suv, sw, o, oc) + lam2 * (bits(&m, &lev) + 3. + mvb as f32);
             if skip < f32::MAX && skip <= inter {
                 copy(&mut self.y[o..], ls, &spred, 16, 16, 16); for k in 0..2 { copy(&mut self.uv[k][oc..], cs, &spuv[k], 8, 8, 8) }
-                m.kind = Kind::Skip; m.mv = [smv; 4]; m.cbp = 0; m.nz = 0; m.t8 = false; inter = skip;
-            }
+                m.kind = Kind::Skip; m.mv[0] = [smv; 4]; m.cbp = 0; m.nz = 0; m.t8 = false; inter = skip;
             }
         }
-        if self.intra || inter > 70. * lam2 {
+        self.finish_mb(mx, my, m, lev, inter, satd_inter, c16);
+    }
+    /// Try intra coding where motion did badly, then write the macroblock.
+    fn finish_mb(&mut self, mx: usize, my: usize, mut m: Mb, mut lev: Lev, inter: f32, satd_inter: u32, c16: (u32, u8)) {
+        let i = my * self.mbw + mx; let sw = self.src.w; let py = self.my0 + my; let (ls, cs) = (self.ls, self.cs); let (so, sc) = (py * 16 * sw + mx * 16, py * 8 * (sw / 2) + mx * 8);
+        let (o, oc) = (my * 16 * ls + PAD + mx * 16, my * 8 * cs + CPAD + mx * 8); let src = self.src; let sy = &src.y[so..]; let suv = [&src.u[sc..], &src.v[sc..]];
+        let qp = m.qp as i32; let lam = lambda(qp); let lam2 = lambda2(qp);
+        if self.intra || inter > 30. * lam2 {
             let (mut ky, mut kuv, km, kl) = ([0u8; 256], [[0u8; 64]; 2], m, Lev { ..lev });
             if !self.intra { copy(&mut ky, 16, &self.y[o..], ls, 16, 16); for k in 0..2 { copy(&mut kuv[k], 8, &self.uv[k][oc..], cs, 8, 8) } }
             let limit = if self.intra || inter > 300. * lam2 { u32::MAX } else { satd_inter.saturating_mul(2) };
             let found = self.intra_mb(mx, my, o, oc, sy, suv, qp, lam, limit, c16, &mut m, &mut lev);
-            if !self.intra && (!found || self.err(sy, suv, sw, o, oc, qp) + lam2 * (bits(&m, &lev) + 8.) >= inter) {
+            if !self.intra && (!found || self.err(sy, suv, sw, o, oc) + lam2 * (bits(&m, &lev) + 8.) >= inter) {
                 m = km; lev = kl; copy(&mut self.y[o..], ls, &ky, 16, 16, 16); for k in 0..2 { copy(&mut self.uv[k][oc..], cs, &kuv[k], 8, 8, 8) }
             }
         }
-        if m.kind == Kind::Skip { let v = m.mv[0]; return self.put_skip(mx, my, m, v) }
+        if m.kind == Kind::Skip { return self.put_skip(mx, my, m) }
         self.write_mb(mx, my, &mut m, &lev);
         self.mbs[i] = m;
     }
-    fn put_skip(&mut self, mx: usize, my: usize, mut m: Mb, mv: [i16; 2]) {
-        m.kind = Kind::Skip; m.mv = [mv; 4]; m.qp = self.last_qp as u8; m.nz = 0; m.cbp = 0; m.t8 = false; m.mvd = Default::default(); self.last_dqp = false;
-        let c = 11 + self.skip_ctx(mx, my); self.cabac.bit(c, true); self.mbs[my * self.mbw + mx] = m;
+    /// Write a skipped macroblock; `m` holds its derived motion.
+    fn put_skip(&mut self, mx: usize, my: usize, mut m: Mb) {
+        m.kind = Kind::Skip; m.dir = 0; m.qp = self.last_qp as u8; m.nz = 0; m.cbp = 0; m.t8 = false; m.mvd = Default::default(); self.last_dqp = false;
+        let c = if self.anchor { 11 } else { 24 } + self.skip_ctx(mx, my); self.cabac.bit(c, true); self.mbs[my * self.mbw + mx] = m;
+    }
+    fn macroblock_b(&mut self, mx: usize, my: usize) {
+        let sw = self.src.w; let py = self.my0 + my; let (ls, cs) = (self.ls, self.cs); let (so, sc) = (py * 16 * sw + mx * 16, py * 8 * (sw / 2) + mx * 8);
+        let (o, oc) = (my * 16 * ls + PAD + mx * 16, my * 8 * cs + CPAD + mx * 8); let src = self.src; let sy = &src.y[so..]; let suv = [&src.u[sc..], &src.v[sc..]];
+        let qp = self.pick_qp(mx, my); let lam = lambda(qp); let lam2 = lambda2(qp); let i = my * self.mbw + mx;
+        let mut lev = Lev { y: [[0; 16]; 16], ydc: [0; 16], c: [[0; 16]; 16], cdc: [[0; 4]; 2] };
+        let mut d = Mb { qp: qp as u8, kind: Kind::Dir, ..Default::default() }; self.direct(mx, my, &mut d);
+        let (mut dp, mut dpuv) = ([0u8; 256], [[0u8; 64]; 2]); let (mut skip, mut dsatd) = (f32::MAX, u32::MAX);
+        let dok = (0..4).all(|b| (0..2).all(|l| d.uses[b] >> l & 1 == 0 || self.mv_ok(mx, my, d.mv[l][b])));
+        let error = |p: &[u8; 256], uv: &[[u8; 64]; 2]| (ssd(sy, sw, p, 16, 16, 16) + ssd(suv[0], sw / 2, &uv[0], 8, 8, 8) + ssd(suv[1], sw / 2, &uv[1], 8, 8, 8)) as f32;
+        if dok {
+            self.predict(mx, my, &d, &mut dp, &mut dpuv); skip = error(&dp, &dpuv) + 0.5 * lam2;
+            if skip < 150. * lam2 { let mut t = d; self.code_inter(sy, suv, &dp, &dpuv, qp, &mut t, &mut lev);
+                if t.cbp == 0 { copy(&mut self.y[o..], ls, &dp, 16, 16, 16); for k in 0..2 { copy(&mut self.uv[k][oc..], cs, &dpuv[k], 8, 8, 8) } return self.put_skip(mx, my, d) } }
+            dsatd = satd(sy, sw, &dp, 16, 16, 16) + (lam >> 4);
+        }
+        let mut m = d; let mut best = dsatd;
+        if dsatd as f32 > 3. * lam as f32 {
+            // Whole macroblock from the earlier picture, the later one, or the average of both.
+            let e = Mb { qp: qp as u8, ..Default::default() }; let col = self.old[i].mv[0]; let mut v = [[0i16; 2]; 2]; let mut c = [0; 2]; let mut rate = [0; 2];
+            let bits = |m: [i16; 2], p: [i16; 2]| (lam * (mv_bits((m[0] - p[0]) as i32) + mv_bits((m[1] - p[1]) as i32))) >> 4;
+            for l in 0..2 {
+                let p = self.mvp(l, mx, my, 4, &e); let sc = |v: [i16; 2]| v.map(|x| ((x as i32 * self.tscale[l]) >> 8) as i16); let mut cands = [p, sc(col[0]), sc(col[3]), d.mv[l][0], p, p];
+                if mx > 0 { cands[4] = self.mbs[i - 1].mv[l][1] } if my > 0 { cands[5] = self.mbs[i - self.mbw].mv[l][2] }
+                (v[l], c[l]) = self.search(l, mx, my, 0, 0, 16, p, &cands, lam); rate[l] = bits(v[l], p);
+            }
+            let whole = |u: u8| Mb { kind: Kind::P16, uses: [u; 4], mv: [if u & 1 != 0 { [v[0]; 4] } else { [[0; 2]; 4] }, if u & 2 != 0 { [v[1]; 4] } else { [[0; 2]; 4] }], ..e };
+            for l in 0..2 { let k = c[l] + ((lam * 3) >> 4); if k < best { best = k; m = whole(1 << l) } }
+            let px = (mx * 16, py * 16); let mut t = [0; 256]; let mut a = [0; 256]; let (p, st) = self.luma(0, px.0, px.1, v[0], 16, 16, &mut t); copy(&mut a, 16, p, st, 16, 16);
+            let mut t = [0; 256]; let (p, st) = self.luma(1, px.0, px.1, v[1], 16, 16, &mut t); blend(self.late, &mut a, 16, p, st, 16, 16);
+            let k = satd(sy, sw, &a, 16, 16, 16) + rate[0] + rate[1] + ((lam * 5) >> 4); if k < best { best = k; m = whole(3) }
+            if !self.fast && best as f32 > 6. * lam as f32 {
+                let mut t = Mb { kind: Kind::P8, ..e }; let mut tot = (lam * 6) >> 4;
+                for b in 0..4 { let (x, y) = (b & 1, b >> 1); let s = &sy[y * 8 * sw + x * 8..]; let mut q = (u32::MAX, 0u8, [[0i16; 2]; 2], false);
+                    if dok { q = (satd(s, sw, &dp[y * 128 + x * 8..], 16, 8, 8) + (lam >> 4), d.uses[b], [d.mv[0][b], d.mv[1][b]], true) }
+                    if q.0 as f32 > 2. * lam as f32 {
+                        let mut w = [[0i16; 2]; 2]; let mut r = [0; 2];
+                        for l in 0..2 { let p = self.mvp(l, mx, my, b, &t); let (z, k) = self.search(l, mx, my, x * 8, y * 8, 8, p, &[v[l], p, d.mv[l][b]], lam); w[l] = z; r[l] = bits(z, p);
+                            let k = k + ((lam * 3) >> 4); if k < q.0 { q = (k, 1 << l, [if l == 0 { z } else { [0; 2] }, if l == 1 { z } else { [0; 2] }], false) } }
+                        let (bx, by) = (px.0 + x * 8, px.1 + y * 8); let mut f = [0; 256]; let mut a = [0; 256]; let (p, st) = self.luma(0, bx, by, w[0], 8, 8, &mut f); copy(&mut a, 16, p, st, 8, 8);
+                        let mut f = [0; 256]; let (p, st) = self.luma(1, bx, by, w[1], 8, 8, &mut f); blend(self.late, &mut a, 16, p, st, 8, 8);
+                        let k = satd(s, sw, &a, 16, 8, 8) + r[0] + r[1] + ((lam * 5) >> 4); if k < q.0 { q = (k, 3, w, false) }
+                    }
+                    t.uses[b] = q.1; t.mv[0][b] = q.2[0]; t.mv[1][b] = q.2[1]; if q.3 { t.dir |= 1 << b } tot += q.0; if tot >= best { break }
+                }
+                if tot < best && t.dir != 15 { best = tot; m = t }
+            }
+        }
+        // Code the winner, and the derived motion too when it came close; keep the cheaper in error + bits.
+        let mut won: Option<(f32, Mb, Lev)> = None; let close = m.kind != Kind::Dir && dok && (dsatd as f32) < best as f32 * 1.25;
+        for m0 in [Some(m), close.then_some(d)].into_iter().flatten() {
+            let mut m = m0; let (mut p, mut uv) = (dp, dpuv); if m.kind != Kind::Dir { self.predict(mx, my, &m, &mut p, &mut uv) }
+            self.code_inter(sy, suv, &p, &uv, qp, &mut m, &mut lev);
+            self.recon_inter(o, oc, &p, &uv, qp, &m, &lev); self.prune(o, sy, &p, qp, &mut m, &lev); if m.kind == Kind::Dir && m.cbp == 0 { m.kind = Kind::Skip }
+            let mvb = match m.kind { Kind::Skip => 0.5, Kind::Dir => 2., Kind::P16 => { let mut n = 4.; for l in 0..2 { if m.uses[0] >> l & 1 != 0 { let q = self.mvp(l, mx, my, 4, &Mb::default()); n += (mv_bits((m.mv[l][0][0] - q[0]) as i32) + mv_bits((m.mv[l][0][1] - q[1]) as i32)) as f32 } } n }, _ => 26. - 5. * m.dir.count_ones() as f32 };
+            let c = self.err(sy, suv, sw, o, oc) + lam2 * (bits(&m, &lev) + mvb); if won.as_ref().is_none_or(|w| c < w.0) { won = Some((c, m, lev)) }
+        }
+        let (c, mut m, lev) = won.unwrap(); let mut inter = c;
+        if skip <= c { m = Mb { kind: Kind::Skip, ..d }; inter = skip }
+        if m.kind == Kind::Skip { copy(&mut self.y[o..], ls, &dp, 16, 16, 16); for k in 0..2 { copy(&mut self.uv[k][oc..], cs, &dpuv[k], 8, 8, 8) } }
+        else if close { let (mut p, mut uv) = (dp, dpuv); if m.kind != Kind::Dir { self.predict(mx, my, &m, &mut p, &mut uv) } self.recon_inter(o, oc, &p, &uv, qp, &m, &lev) }
+        let c16 = if inter > 70. * lam2 { self.intra16(mx, my, o, sy, 3) } else { (u32::MAX, 2) };
+        self.finish_mb(mx, my, m, lev, inter, best, c16);
     }
     /// Squared error of the reconstructed macroblock.
-    fn err(&self, sy: &[u8], suv: [&[u8]; 2], sw: usize, o: usize, oc: usize, qp: i32) -> f32 {
-        (ssd(sy, sw, &self.y[o..], self.g.ls, 16, 16, peak(qp)) + ssd(suv[0], sw / 2, &self.uv[0][oc..], self.g.cs, 8, 8, peak(qp)) + ssd(suv[1], sw / 2, &self.uv[1][oc..], self.g.cs, 8, 8, peak(qp))) as f32
+    fn err(&self, sy: &[u8], suv: [&[u8]; 2], sw: usize, o: usize, oc: usize) -> f32 {
+        (ssd(sy, sw, &self.y[o..], self.g.ls, 16, 16) + ssd(suv[0], sw / 2, &self.uv[0][oc..], self.g.cs, 8, 8) + ssd(suv[1], sw / 2, &self.uv[1][oc..], self.g.cs, 8, 8)) as f32
     }
     /// Cheapest of the first `n` 16x16 intra modes.
     fn intra16(&self, mx: usize, my: usize, o: usize, sy: &[u8], n: u8) -> (u32, u8) {
@@ -586,7 +691,7 @@ impl<'a> Slice<'a> {
         let (mut modes, mut l, mut nz) = ([2; 16], [[0; 16]; 16], 0);
         if (self.intra || !(m.kind == Kind::I4 && (best as f32) < 200. * lam as f32 && m.i4.iter().all(|&v| v < 3))) && self.intra4(mx, my, qp, lam, best, &mut modes, &mut l, &mut nz) < best { m.kind = Kind::I4; m.t8 = false; m.i4 = modes; lev.y = l; m.nz = nz }
         else if m.kind == Kind::I4 { copy(&mut self.y[o..], self.g.ls, &keep, 16, 16, 16) }
-        m.mv = [[0; 2]; 4];
+        m.mv = Default::default(); m.uses = [0; 4]; m.dir = 0;
         if m.kind == Kind::I4 { m.cbp = cbp_luma(m.nz) } else {
             let mut pred = [0; 256]; Self::intra_block(self.y, o, self.ls, 16, m16, left, top, false, &mut pred); m.i4[0] = m16;
             m.nz = 0; m.t8 = false; self.code_i16(sy, &pred, o, qp, m, lev);
@@ -603,26 +708,27 @@ impl<'a> Slice<'a> {
     }
 
     fn code_inter(&self, sy: &[u8], suv: [&[u8]; 2], pred: &[u8; 256], puv: &[[u8; 64]; 2], qp: i32, m: &mut Mb, lev: &mut Lev) {
+        let (dz, d1, d2) = if self.anchor { (52, 2, 3) } else { (44, 2, 3) };
         residual8(sy, self.src.w, pred, 16, &mut lev.y); m.t8 = sa8d(&lev.y) < satd(sy, self.src.w, pred, 16, 16, 16);
         if m.t8 {
-            fdct8(&mut lev.y); let (mut b8, two) = quant8(&mut lev.y, qp, 60); let mut total = 0;
-            for b in 0..4 { if b8 >> b & 1 != 0 { let sc = if two >> b & 1 != 0 { 9 } else { score8(&lev.y, b) }; if sc < 2 { b8 &= !(1 << b) } else { total += sc } } }
-            if total < 3 { b8 = 0 }
+            fdct8(&mut lev.y); let (mut b8, two) = quant8(&mut lev.y, qp, dz); let mut total = 0;
+            for b in 0..4 { if b8 >> b & 1 != 0 { let sc = if two >> b & 1 != 0 { 9 } else { score8(&lev.y, b) }; if sc < d1 { b8 &= !(1 << b) } else { total += sc } } }
+            if total < d2 { b8 = 0 }
             m.nz = (0..4).filter(|b| b8 >> b & 1 != 0).map(|b| 0x33 << ((b & 1) * 2 + (b >> 1) * 8)).sum(); m.cbp = b8 as u8; m.t8 = b8 != 0;
-            return self.code_chroma(suv, puv, qp, 48, m, lev);
+            return self.code_chroma(suv, puv, qp, dz * 4 / 5, m, lev);
         }
         residual16(sy, self.src.w, pred, 16, &mut lev.y); fdct(&mut lev.y);
-        let (mut nz, two) = quant(&mut lev.y, qp, 60, false);
+        let (mut nz, two) = quant(&mut lev.y, qp, dz, false);
         // Drop 8x8 groups that hold only a stray +-1: they cost more bits than they are worth.
         if nz != 0 {
             let mut total = 0;
             for b in 0..4 { let mask = 0x33u32 << ((b & 1) * 2 + (b >> 1) * 8); let mut sc = if nz & two & mask != 0 { 9 } else { 0 };
                 if sc == 0 { for r in 0..16 { if nz & mask & 1 << r != 0 { sc += self.score(&lev.y, r, 0); } } }
-                if sc < 2 { nz &= !mask } else { total += sc } }
-            if total < 3 { nz = 0 }
+                if sc < d1 { nz &= !mask } else { total += sc } }
+            if total < d2 { nz = 0 }
         }
         m.nz = nz; m.cbp = cbp_luma(nz);
-        self.code_chroma(suv, puv, qp, 48, m, lev);
+        self.code_chroma(suv, puv, qp, dz * 4 / 5, m, lev);
     }
     fn score(&self, c: &Soa, r: usize, from: usize) -> u32 {
         const DS: [u32; 16] = [3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -662,6 +768,14 @@ impl<'a> Slice<'a> {
         }
         self.recon_chroma(oc, puv, qp, m, lev);
     }
+    /// After reconstruction: take back the luma of every 8x8 block that costs more bits than its detail is worth.
+    fn prune(&mut self, o: usize, sy: &[u8], pred: &[u8; 256], qp: i32, m: &mut Mb, lev: &Lev) {
+        if m.cbp & 15 == 0 { return } let (sw, ls) = (self.src.w, self.ls); let lam2 = lambda2(qp); let w = weigh8(&lev.y, m.t8);
+        for b in 0..4 { if m.cbp >> b & 1 == 0 { continue } let (x, y) = ((b & 1) * 8, (b >> 1) * 8); let (s, p, d) = (&sy[y * sw + x..], &pred[y * 16 + x..], o + y * ls + x);
+            if ssd(s, sw, p, 16, 8, 8) as f32 <= ssd(s, sw, &self.y[d..], ls, 8, 8) as f32 + lam2 * price(w[b]) {
+                copy(&mut self.y[d..], ls, p, 16, 8, 8); m.cbp &= !(1 << b); m.nz &= !(0x33 << ((b & 1) * 2 + (b >> 1) * 8)) } }
+        if m.cbp & 15 == 0 { m.t8 = false }
+    }
     fn recon_chroma(&mut self, oc: usize, puv: &[[u8; 64]; 2], qp: i32, m: &Mb, lev: &Lev) {
         if m.cbp >> 4 == 0 { for k in 0..2 { copy(&mut self.uv[k][oc..], self.g.cs, &puv[k], 8, 8, 8) } return }
         let q = QPC[qp as usize] as i32; let ac = m.nz >> 19; let mut c = lev.c;
@@ -680,25 +794,32 @@ impl<'a> Slice<'a> {
     fn write_mb(&mut self, mx: usize, my: usize, m: &mut Mb, lev: &Lev) {
         let (l, a) = (self.left(mx, my).copied(), self.above(mx, my).copied()); let qp = m.qp as i32;
         if !self.intra {
-            let c = 11 + self.skip_ctx(mx, my); self.cabac.bit(c, false);
-            self.cabac.bit(14, m.kind.intra());
-            if !m.kind.intra() {
-                self.cabac.bit(15, false); self.cabac.bit(16, m.kind == Kind::P8);
-                let n = if m.kind == Kind::P8 { for _ in 0..4 { self.cabac.bit(21, true) } 4 } else { 1 };
-                for b in 0..n {
-                    let p = self.mvp(mx, my, if n == 1 { 4 } else { b }, &m.mv);
-                    let z = [0u8; 2]; let (x, y) = (b & 1, b >> 1);
-                    let na = if x > 0 { m.mvd[b - 1] } else { l.map_or(z, |l| l.mvd[b + 1]) };
-                    let nb = if y > 0 { m.mvd[b - 2] } else { a.map_or(z, |a| a.mvd[b + 2]) };
-                    let mut st = [0; 2];
-                    for i in 0..2 { let d = (m.mv[b][i] - p[i]) as i32; self.write_mvd(40 + 7 * i, na[i] as u32 + nb[i] as u32, d); st[i] = d.unsigned_abs().min(100) as u8 }
-                    if n == 1 { m.mvd = [st; 4] } else { m.mvd[b] = st }
+            let c = if self.anchor { 11 } else { 24 } + self.skip_ctx(mx, my); self.cabac.bit(c, false);
+            if self.anchor {
+                self.cabac.bit(14, m.kind.intra());
+                if !m.kind.intra() { self.cabac.bit(15, false); self.cabac.bit(16, m.kind == Kind::P8); if m.kind == Kind::P8 { for _ in 0..4 { self.cabac.bit(21, true) } } }
+            } else {
+                let f = |m: Option<Mb>| m.is_some_and(|m| !matches!(m.kind, Kind::Skip | Kind::Dir)) as usize; let c = &mut self.cabac; c.bit(27 + f(l) + f(a), m.kind != Kind::Dir);
+                if m.kind == Kind::P16 && m.uses[0] < 3 { c.bit(30, false); c.bit(32, m.uses[0] == 2) }
+                else if m.kind != Kind::Dir { let v = match m.kind { Kind::P16 => 0, Kind::P8 => 15, _ => 13 }; c.bit(30, true); for (i, k) in [31, 32, 32, 32].into_iter().enumerate() { c.bit(k, v >> (3 - i) & 1 != 0) } }
+                if m.kind == Kind::P8 { for b in 0..4 { let on = m.dir >> b & 1 == 0; c.bit(36, on); if !on { continue }
+                    let u = m.uses[b]; c.bit(37, u == 3); if u < 3 { c.bit(39, u == 2) } else { c.bit(38, false); c.bit(39, false); c.bit(39, false) } } }
+            }
+            if !m.kind.intra() && m.kind != Kind::Dir { let n = if m.kind == Kind::P8 { 4 } else { 1 };
+                for t in 0..2 { let mut done = [[0u8; 2]; 4];
+                    for b in 0..n { if m.uses[b] >> t & 1 == 0 || m.dir >> b & 1 != 0 { continue }
+                        let p = self.mvp(t, mx, my, if n == 1 { 4 } else { b }, m); let z = [0u8; 2]; let (x, y) = (b & 1, b >> 1);
+                        let na = if x > 0 { done[b - 1] } else { l.map_or(z, |l| l.mvd[t][b + 1]) }; let nb = if y > 0 { done[b - 2] } else { a.map_or(z, |a| a.mvd[t][b + 2]) };
+                        let mut st = [0; 2]; for i in 0..2 { let d = (m.mv[t][b][i] - p[i]) as i32; self.write_mvd(40 + 7 * i, na[i] as u32 + nb[i] as u32, d); st[i] = d.unsigned_abs().min(100) as u8 }
+                        if n == 1 { done = [st; 4] } else { done[b] = st }
+                    }
+                    m.mvd[t] = done;
                 }
             }
         }
         if m.kind.intra() {
             let i4 = m.kind == Kind::I4;
-            let base = if self.intra { let f = |m: Option<Mb>| m.is_some_and(|m| m.kind != Kind::I4) as usize; self.cabac.bit(3 + f(l) + f(a), !i4); 5 } else { self.cabac.bit(17, !i4); 17 };
+            let base = if self.intra { let f = |m: Option<Mb>| m.is_some_and(|m| m.kind != Kind::I4) as usize; self.cabac.bit(3 + f(l) + f(a), !i4); 5 } else { let b = if self.anchor { 17 } else { 32 }; self.cabac.bit(b, !i4); b };
             if !i4 {
                 let e = self.intra as usize; let ch = m.cbp >> 4; self.cabac.term0();
                 self.cabac.bit(base + 1, m.cbp & 15 != 0); self.cabac.bit(base + 2, ch != 0); if ch != 0 { self.cabac.bit(base + 2 + e, ch == 2) }
@@ -809,12 +930,12 @@ impl<'a> Slice<'a> {
                     let p = if e == 0 { nb.unwrap() } else { m };
                     let mut bs = [0u8; 4];
                     if m.kind.intra() || p.kind.intra() { bs = [if e == 0 { 4 } else { 3 }; 4] }
-                    else if e > 0 && m.nz & 0xffff == 0 && (e & 1 == 1 || m.kind != Kind::P8) { continue }
+                    else if e > 0 && m.nz & 0xffff == 0 && (e & 1 == 1 || self.anchor && m.kind != Kind::P8) { continue }
                     else { for i in 0..4 {
                         let at = |e: usize| if dir == 0 { i * 4 + e } else { e * 4 + i };
                         let (q, pb) = (at(e), at((e + 3) & 3)); let b8 = |r: usize| (r >> 1 & 1) + (r >> 3) * 2;
                         bs[i] = if (m.nz >> q | p.nz >> pb) & 1 != 0 { 2 } else {
-                            let (a, b) = (m.mv[b8(q)], p.mv[b8(pb)]); ((a[0] - b[0]).abs() >= 4 || (a[1] - b[1]).abs() >= 4) as u8 };
+                            let (i, j) = (b8(q), b8(pb)); (m.uses[i] != p.uses[j] || (0..2).any(|l| { let (a, b) = (m.mv[l][i], p.mv[l][j]); (a[0] - b[0]).abs() >= 4 || (a[1] - b[1]).abs() >= 4 })) as u8 };
                     } }
                     if bs == [0; 4] { continue }
                     let (across, along) = if dir == 0 { (1, ls) } else { (ls, 1) };
@@ -829,7 +950,6 @@ impl<'a> Slice<'a> {
         } }
     }
 }
-type Vec3 = [bool; 3];
 
 /// Levels of 8x8 block `b` in scan order.
 #[inline(always)]
@@ -837,8 +957,8 @@ fn scan8(y: &Soa, b: usize) -> [i16; 64] { let f = y.as_flattened(); let at = (b
 fn score8(y: &Soa, b: usize) -> u32 { let (mut s, mut run) = (0, 0u32); for v in scan8(y, b) { if v == 0 { run += 1 } else { s += match run { 0..=3 => 3, 4..=11 => 2, 12..=23 => 1, _ => 0 }; run = 0 } } s }
 /// Rough size of the coded levels in bits.
 fn bits(m: &Mb, lev: &Lev) -> f32 {
-    let mut n = (0, 0); if m.nz & 0x1ffff != 0 { n = weigh(&lev.y) } if m.cbp >> 4 != 0 { let c = weigh(&lev.c); n.0 += c.0; n.1 += c.1 }
-    3. * n.0 as f32 + 1. * (n.1 - n.0) as f32
+    let mut n = 0.; if m.nz & 0x1ffff != 0 { let w = weigh8(&lev.y, m.t8); for b in 0..4 { if m.cbp >> b & 1 != 0 { n += price(w[b]) } } }
+    if m.kind == Kind::I16 { n += 10. + 4. * lev.ydc.iter().filter(|v| **v != 0).count() as f32 } if m.cbp >> 4 != 0 { n += price(weigh(&lev.c)) + 4. * lev.cdc.iter().flatten().filter(|v| **v != 0).count() as f32 } n
 }
 fn cbp_luma(nz: u32) -> u8 { (0..4).filter(|b| nz & 0x33 << ((b & 1) * 2 + (b >> 1) * 8) != 0).map(|b| 1 << b).sum() }
 
@@ -924,4 +1044,8 @@ fn predn<const N: usize, const E: usize, const A: usize>(e: &[i32; E], mode: u8,
     o
 }
 /// Largest pixel error that ordinary quantization leaves at this quantizer.
-fn peak(qp: i32) -> i16 { (6. + 0.3 * 2f32.powf(qp as f32 / 6.)) as i16 }
+/// Rough cost in bits of `n.0` non-zero levels whose magnitudes add up to `n.1` (fitted to real streams).
+fn price(n: (u32, u32)) -> f32 { if n.0 == 0 { 0. } else { 4. + 5.4 * n.0 as f32 + 1.4 * (n.1 - n.0) as f32 } }
+/// Price of one bit in SATD (1/16 units) and in squared error.
+fn lambda(qp: i32) -> u32 { (4. * 2f32.powf(qp as f32 / 6.)) as u32 }
+fn lambda2(qp: i32) -> f32 { 0.9 * 2f32.powf((qp - 12) as f32 / 3.) }

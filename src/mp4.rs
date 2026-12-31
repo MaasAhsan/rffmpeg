@@ -14,11 +14,11 @@ fn bx(t: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
 fn be(v: &[u32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_be_bytes()).collect() }
 
 /// `avc1` sample entry for an SPS/PPS pair.
-pub fn avc1(w: u16, h: u16, sps: &[u8], pps: &[u8]) -> Vec<u8> {
+pub fn avc1(w: u16, h: u16, sar: (u32, u32), sps: &[u8], pps: &[u8]) -> Vec<u8> {
     let mut c = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1]; c.extend((sps.len() as u16).to_be_bytes()); c.extend(sps); c.push(1); c.extend((pps.len() as u16).to_be_bytes()); c.extend(pps);
     let mut e = vec![0u8; 78]; e[7] = 1; e[24..26].copy_from_slice(&w.to_be_bytes()); e[26..28].copy_from_slice(&h.to_be_bytes());
     e[29] = 0x48; e[33] = 0x48; e[41] = 1; e[75] = 24; e[76] = 0xff; e[77] = 0xff;
-    bx(b"avc1", &[&e, &bx(b"avcC", &[&c]), &bx(b"pasp", &[&be(&[1, 1])])])
+    bx(b"avc1", &[&e, &bx(b"avcC", &[&c]), &bx(b"pasp", &[&be(&[sar.0, sar.1])])])
 }
 
 pub struct Writer { f: BufWriter<File>, path: String, track: Track, samples: Vec<Sample>, len: u64, faststart: bool }

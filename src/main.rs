@@ -1,4 +1,4 @@
-//! rffmpeg: an ffmpeg-style command that turns frames into H.264 MP4 quickly.
+//! rempeg: an ffmpeg-style command that turns frames into H.264 MP4 quickly.
 //! Jobs outside the native path are handed, unchanged, to the real ffmpeg.
 mod cabac; mod dsp; mod h264; mod jpeg; mod mp4; mod tables;
 #[cfg(test)] mod tests;
@@ -14,18 +14,18 @@ enum Input { JpegPipe(String), JpegSeq(String, u32), Raw(String, Pix, usize, usi
 #[derive(Clone, PartialEq, Debug)]
 struct Job { input: Input, fps: (u32, u32), crf: f32, gop: u32, threads: usize, faststart: bool, overwrite: bool, quiet: bool, out: String }
 
-const HELP: &str = "rffmpeg 0.3.0 - fast frames-to-MP4 encoder with ffmpeg-style options
+const HELP: &str = "rempeg 0.3.1 - fast frames-to-MP4 encoder with ffmpeg-style options
 
 Native (fast) jobs:
-  JPEG pipe      ... | rffmpeg -f image2pipe -framerate 30 -c:v mjpeg -i - -c:v libx264 -crf 17 -pix_fmt yuv420p out.mp4
-  JPEG sequence  rffmpeg -framerate 30 -i frames/%04d.jpg -c:v libx264 -crf 17 -pix_fmt yuv420p out.mp4
-  raw frames     ... | rffmpeg -f rawvideo -pix_fmt rgb24 -s 1920x1080 -r 30 -i - -c:v libx264 -crf 17 -pix_fmt yuv420p out.mp4
-  join segments  rffmpeg -f concat -safe 0 -i list.txt -c copy out.mp4
+  JPEG pipe      ... | rempeg -f image2pipe -framerate 30 -c:v mjpeg -i - -c:v libx264 -crf 17 -pix_fmt yuv420p out.mp4
+  JPEG sequence  rempeg -framerate 30 -i frames/%04d.jpg -c:v libx264 -crf 17 -pix_fmt yuv420p out.mp4
+  raw frames     ... | rempeg -f rawvideo -pix_fmt rgb24 -s 1920x1080 -r 30 -i - -c:v libx264 -crf 17 -pix_fmt yuv420p out.mp4
+  join segments  rempeg -f concat -safe 0 -i list.txt -c copy out.mp4
 Options: -crf N  -g N  -r/-framerate N  -threads N  -movflags +faststart  -y  -n  -v LEVEL
 -preset is accepted and ignored: there is one speed.
 
-Any other command line is passed to the real ffmpeg (from PATH, or RFFMPEG_FFMPEG).
-Set RFFMPEG_NO_FALLBACK=1 to get an error instead.";
+Any other command line is passed to the real ffmpeg (from PATH, or REMPEG_FFMPEG).
+Set REMPEG_NO_FALLBACK=1 to get an error instead.";
 
 fn parse_fps(s: &str) -> Option<(u32, u32)> {
     let ok = |a: u32, b: u32| -> Option<(u32, u32)> { if a == 0 || b == 0 { return None } let (mut x, mut y) = (a, b); while y > 0 { (x, y) = (y, x % y) } let r = (a / x, b / x); (r.0 <= 1_000_000 && r.1 <= 100_000 && r.0 / r.1 <= 1000).then_some(r) };
@@ -218,7 +218,7 @@ fn copy(j: &Job, r: Vec<mp4::Reader>) -> Result<(usize, u64), String> {
     let r = (|| { for mut f in r { for i in 0..f.samples.len() { f.read(i, &mut b).map_err(e)?; let s = f.samples[i]; w.push(&b, s.dur, s.cts, s.key).map_err(e)? } } w.finish().map_err(e) })(); cleanup(j, true, r)
 }
 
-fn say(m: &str) { let _ = writeln!(std::io::stderr(), "rffmpeg: {m}"); }
+fn say(m: &str) { let _ = writeln!(std::io::stderr(), "rempeg: {m}"); }
 /// Is `p` this program, directly, through a link or as a copy (the usual way on Windows)?
 fn is_me(p: &std::path::Path) -> bool {
     let Ok(me) = std::env::current_exe() else { return false }; if let (Ok(a), Ok(b)) = (me.canonicalize(), p.canonicalize()) { if a == b { return true } }
@@ -227,13 +227,13 @@ fn is_me(p: &std::path::Path) -> bool {
 
 fn fallback(args: &[std::ffi::OsString], why: &str) -> ! {
     let die = |m: &str| -> ! { say(m); std::process::exit(1) };
-    if std::env::var_os("RFFMPEG_NO_FALLBACK").is_some() { die(&format!("not supported natively: {why}")) }
-    let exe = std::env::var_os("RFFMPEG_FFMPEG").map(std::path::PathBuf::from).or_else(|| std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })).find(|p| p.is_file() && !is_me(p)));
+    if std::env::var_os("REMPEG_NO_FALLBACK").is_some() { die(&format!("not supported natively: {why}")) }
+    let exe = std::env::var_os("REMPEG_FFMPEG").map(std::path::PathBuf::from).or_else(|| std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })).find(|p| p.is_file() && !is_me(p)));
     let Some(exe) = exe else { die(&format!("not supported natively ({why}), and no ffmpeg was found to hand it to")) };
-    // Marker stops an endless loop if that ffmpeg is itself a wrapper around rffmpeg.
-    if std::env::var_os("RFFMPEG_CHILD").is_some() { die("the ffmpeg on PATH leads back to rffmpeg; set RFFMPEG_FFMPEG") }
+    // Marker stops an endless loop if that ffmpeg is itself a wrapper around rempeg.
+    if std::env::var_os("REMPEG_CHILD").is_some() { die("the ffmpeg on PATH leads back to rempeg; set REMPEG_FFMPEG") }
     say(&format!("using ffmpeg for this job ({why})"));
-    match std::process::Command::new(&exe).args(args).env("RFFMPEG_CHILD", "1").status() { Ok(s) => std::process::exit(s.code().unwrap_or(1)), Err(e) => die(&format!("{}: {e}", exe.display())) }
+    match std::process::Command::new(&exe).args(args).env("REMPEG_CHILD", "1").status() { Ok(s) => std::process::exit(s.code().unwrap_or(1)), Err(e) => die(&format!("{}: {e}", exe.display())) }
 }
 
 fn main() {
@@ -242,7 +242,7 @@ fn main() {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let args: Vec<String> = match raw.iter().map(|a| a.to_str().map(String::from)).collect() { Some(a) => a, None => fallback(&raw, "an argument that is not Unicode") };
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "-help") { let _ = writeln!(std::io::stdout(), "{HELP}"); return }
-    if args[0] == "--version" { let _ = writeln!(std::io::stdout(), "rffmpeg 0.3.0"); return }
+    if args[0] == "--version" { let _ = writeln!(std::io::stdout(), "rempeg 0.3.1"); return }
     let j = match parse(&args) { Ok(j) => j, Err(why) => fallback(&raw, &why) };
     let readers = if matches!(j.input, Input::Concat(_) | Input::Copy(_)) { match open_copy(&j) { Ok(r) => Some(r), Err(why) => fallback(&raw, &why) } } else { None };
     let fail = |m: String| -> ! { say(&m); std::process::exit(1) };

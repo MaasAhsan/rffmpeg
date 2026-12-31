@@ -30,7 +30,7 @@ fn exact_pics(w: usize, h: usize, crf: f32, threads: usize, keyint: u32, n: usiz
         for r in e.recon.drain(..) { want.extend(r) }
     }
     add(e.finish());
-    let f = std::env::temp_dir().join(format!("rffmpeg-test-{}-{w}x{h}-{crf}-{threads}-{keyint}-{n}.h264", std::process::id())); std::fs::write(&f, &bs).unwrap();
+    let f = std::env::temp_dir().join(format!("rempeg-test-{}-{w}x{h}-{crf}-{threads}-{keyint}-{n}.h264", std::process::id())); std::fs::write(&f, &bs).unwrap();
     let o = Command::new("ffmpeg").args(["-v", "warning", "-probesize", "100M", "-i"]).arg(&f).args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]).stdin(Stdio::null()).output().expect("the tests need ffmpeg as reference decoder");
     let _ = std::fs::remove_file(&f); let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.is_empty(), "decoder complained ({w}x{h} crf {crf} thr {threads} {what}): {err}"); assert_eq!(o.stdout.len(), want.len(), "frame count");
@@ -82,7 +82,7 @@ fn mangle(d: &[u8], n: usize, mut f: impl FnMut(&[u8])) {
     for i in 0..n { let mut v = d.to_vec(); for _ in 0..1 + r(6) { let at = r(v.len()); match r(4) { 0 => v[at] = r(256) as u8, 1 => v[at] = 0xff, 2 => { let e = (at + 4).min(v.len()); v[at..e].fill(if i & 1 == 0 { 0xff } else { 0 }) } _ => if i % 5 == 0 { v.truncate(at.max(1)) } else { v[at] ^= 1 << r(8) } } } f(&v) }
 }
 fn ffmpeg_make(args: &str, ext: &str) -> Vec<u8> {
-    let f = std::env::temp_dir().join(format!("rffmpeg-test-{}-{}.{ext}", std::process::id(), args.len()));
+    let f = std::env::temp_dir().join(format!("rempeg-test-{}-{}.{ext}", std::process::id(), args.len()));
     assert!(Command::new("ffmpeg").args(["-v", "error", "-y"]).args(args.split_whitespace()).arg(&f).stdin(Stdio::null()).status().unwrap().success()); let d = std::fs::read(&f).unwrap(); let _ = std::fs::remove_file(&f); d
 }
 #[test] fn damaged_jpeg() {
@@ -93,7 +93,7 @@ fn ffmpeg_make(args: &str, ext: &str) -> Vec<u8> {
     mangle(&d[..head], 20000, |v| { let mut v = v.to_vec(); v.extend(&d[head..]); let _ = jpeg::decode(&v, false); });
 }
 #[test] fn damaged_mp4() {
-    let d = ffmpeg_make("-f lavfi -i testsrc2=s=64x48:r=25 -t 1 -c:v libx264 -pix_fmt yuv420p", "mp4"); let f = std::env::temp_dir().join(format!("rffmpeg-test-{}-bad.mp4", std::process::id())); let p = f.to_str().unwrap();
+    let d = ffmpeg_make("-f lavfi -i testsrc2=s=64x48:r=25 -t 1 -c:v libx264 -pix_fmt yuv420p", "mp4"); let f = std::env::temp_dir().join(format!("rempeg-test-{}-bad.mp4", std::process::id())); let p = f.to_str().unwrap();
     std::fs::write(&f, &d).unwrap(); assert_eq!(mp4::Reader::open(p).unwrap().samples.len(), 25);
     let at = d.windows(4).position(|w| w == b"moov").unwrap() - 4;
     mangle(&d[at..], 3000, |v| { let mut b = d[..at].to_vec(); b.extend(v); std::fs::write(&f, &b).unwrap(); if let Ok(mut r) = mp4::Reader::open(p) { let mut o = vec![]; for i in 0..r.samples.len() { r.read(i, &mut o).unwrap() } } });

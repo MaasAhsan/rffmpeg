@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "rffmpeg"
-version = "0.3.0"
+name = "rempeg"
+version = "0.3.1"

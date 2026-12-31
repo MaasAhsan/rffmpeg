@@ -1,4 +1,6 @@
-# rffmpeg
+# rempeg
+
+**R**ust-**E**ngineered **MPEG**. Called rffmpeg up to version 0.3.0; the encoder is unchanged.
 
 A Rust encoder for turning animation frames into H.264 MP4 files, using ffmpeg's command-line style. No library dependencies.
 
@@ -8,7 +10,7 @@ It is not a port of all of FFmpeg. It does these jobs itself:
 - raw `yuv420p`, `rgb24`, `bgr24`, `rgba` or `bgra` frames to MP4
 - joining or remuxing single-track MP4s with `-c copy`
 
-Every other command (audio, filters, other codecs, PNG input) is passed unchanged to the real `ffmpeg`, with a one-line note on stderr. Set `RFFMPEG_NO_FALLBACK=1` to get an error instead, or `RFFMPEG_FFMPEG` to choose which ffmpeg it uses.
+Every other command (audio, filters, other codecs, PNG input) is passed unchanged to the real `ffmpeg`, with a one-line note on stderr. Set `REMPEG_NO_FALLBACK=1` to get an error instead, or `REMPEG_FFMPEG` to choose which ffmpeg it uses.
 
 ## Build and use
 
@@ -17,7 +19,7 @@ Every other command (audio, filters, other codecs, PNG input) is passed unchange
     SOAK=60 cargo test --release soak -- --ignored     # random clips for 60 seconds
     RAW=clip.yuv SIZE=1080x1920 cargo test --release footage -- --ignored     # your own raw yuv420p clip
 
-    ... | target/release/rffmpeg -y -f image2pipe -framerate 30 -c:v mjpeg -i - -c:v libx264 -crf 17 -pix_fmt yuv420p out.mp4
+    ... | target/release/rempeg -y -f image2pipe -framerate 30 -c:v mjpeg -i - -c:v libx264 -crf 17 -pix_fmt yuv420p out.mp4
 
 To use it in a script that calls `ffmpeg`, put a link or copy of it named `ffmpeg` (`ffmpeg.exe` on Windows) in a folder at the front of `PATH`. It skips itself when it looks for the real ffmpeg.
 
@@ -27,23 +29,23 @@ Ready-made programs are in `bin/`.
 
 | File | For | Tested |
 |---|---|---|
-| `rffmpeg-linux-x86_64` | Linux | yes |
-| `rffmpeg-windows-x86_64.exe` | Windows | under Wine; output identical to Linux |
-| `rffmpeg-mac-apple-silicon` | macOS 11 or later, M-series | builds; the same code passes all tests on emulated ARM Linux, but it has not been run on a Mac |
-| `rffmpeg-mac-intel` | macOS 10.13 or later, Intel | builds; not run on a Mac |
+| `rempeg-linux-x86_64` | Linux | yes |
+| `rempeg-windows-x86_64.exe` | Windows | under Wine; output identical to Linux |
+| `rempeg-mac-apple-silicon` | macOS 11 or later, M-series | builds; the same code passes all tests on emulated ARM Linux, but it has not been run on a Mac |
+| `rempeg-mac-intel` | macOS 10.13 or later, Intel | builds; not run on a Mac |
 
 The programs are not signed by a registered developer. On a Mac, run this once before the first use:
 
-    chmod +x rffmpeg-mac-*
-    xattr -d com.apple.quarantine rffmpeg-mac-*
+    chmod +x rempeg-mac-*
+    xattr -d com.apple.quarantine rempeg-mac-*
 
 On Windows, SmartScreen may ask for confirmation the first time.
 
-## rffmpeg compared with ffmpeg
+## rempeg compared with ffmpeg
 
 **What each one can do**
 
-| | rffmpeg | ffmpeg |
+| | rempeg | ffmpeg |
 |---|---|---|
 | JPEG or raw frames to H.264 MP4 | yes | yes |
 | Joining MP4 clips without re-encoding | yes, one video track | yes, any layout |
@@ -59,20 +61,20 @@ On Windows, SmartScreen may ask for confirmation the first time.
 
 | Encoder | Time | CPU time | Size | SSIM | PSNR |
 |---|---|---|---|---|---|
-| rffmpeg 0.3 | 1.9 s | 6.4 s | 8.4 MB | 0.983 | 45.7 dB |
-| rffmpeg 0.2 | 1.8 s | 5.8 s | 12.7 MB | 0.981 | 46.0 dB |
+| rempeg 0.3 | 1.9 s | 6.4 s | 8.4 MB | 0.983 | 45.7 dB |
+| rempeg 0.2 | 1.8 s | 5.8 s | 12.7 MB | 0.981 | 46.0 dB |
 | ffmpeg ultrafast | 1.8 s | 3.4 s | 17.8 MB | 0.985 | 47.1 dB |
 | ffmpeg veryfast | 3.0 s | 9.6 s | 9.9 MB | 0.986 | 45.6 dB |
 | ffmpeg medium | 7.6 s | 24.5 s | 9.6 MB | 0.985 | 45.8 dB |
 
 Best of three runs.
 
-**A whole render**: drawing 1,122 frames (37 seconds of video) in a browser and encoding them, four workers at once. rffmpeg is the average of two runs, ffmpeg one run each
+**A whole render**: drawing 1,122 frames (37 seconds of video) in a browser and encoding them, four workers at once. rempeg is the average of two runs, ffmpeg one run each
 
 | Encoder | Time | Size |
 |---|---|---|
-| rffmpeg 0.3 | 37.5 s | 53.4 MB |
-| rffmpeg 0.2 | 37.3 s | 92.6 MB |
+| rempeg 0.3 | 37.5 s | 53.4 MB |
+| rempeg 0.2 | 37.3 s | 92.6 MB |
 | ffmpeg veryfast | 48.8 s | 61.4 MB |
 | ffmpeg medium | 81.0 s | 59.4 MB |
 
@@ -80,7 +82,7 @@ So version 0.3 takes the same time as 0.2 and makes files 42% smaller. It takes 
 
 **Size at equal quality**, compared with ffmpeg medium at `-crf 18` (1.00 = same size, lower is better), 40 frames of each clip
 
-| Clip | rffmpeg 0.3, equal PSNR | rffmpeg 0.3, equal SSIM | ffmpeg veryfast, equal PSNR | ffmpeg veryfast, equal SSIM |
+| Clip | rempeg 0.3, equal PSNR | rempeg 0.3, equal SSIM | ffmpeg veryfast, equal PSNR | ffmpeg veryfast, equal SSIM |
 |---|---|---|---|---|
 | grain, shot 1 | 0.84 | 1.04 | 1.13 | 0.92 |
 | grain, shot 2 | 1.03 | 1.12 | 1.09 | 1.02 |
@@ -93,7 +95,7 @@ Measured on a 4-core cloud VM (Xeon, 2.3 GHz) with ffmpeg 6.1.1 and libx264. Hig
 
 **Which to use**
 
-- **rffmpeg** for animation with film grain at high quality (about `-crf 15` to `21`), when many frames have to be encoded quickly.
+- **rempeg** for animation with film grain at high quality (about `-crf 15` to `21`), when many frames have to be encoded quickly.
 - **ffmpeg `veryfast` or `medium`** for clean footage without grain, for low bitrates, or when the smallest file matters more than time.
 - **ffmpeg `ultrafast`** when CPU time matters most and size does not.
 - **ffmpeg** for everything else.

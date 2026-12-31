@@ -1,0 +1,12 @@
+#!/bin/sh
+# Starts the program that fits this computer.
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) exe=rempeg-linux-x86_64 ;;
+  Linux-aarch64 | Linux-arm64) exe=rempeg-linux-arm64 ;;
+  Darwin-arm64) exe=rempeg-mac-apple-silicon ;;
+  Darwin-x86_64) exe=rempeg-mac-intel ;;
+  MINGW* | MSYS* | CYGWIN*) exe=rempeg-windows-x86_64.exe ;;
+  *) echo "rempeg: no ready-made program for $(uname -s) $(uname -m); build it with cargo build --release" >&2; exit 1 ;;
+esac
+exec "$here/$exe" "$@"

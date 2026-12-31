@@ -1,8 +1,8 @@
 [package]
 name = "rempeg"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
-description = "Rust-Engineered MPEG: a fast frames-to-MP4 encoder with an ffmpeg-style command line"
+description = "Rust-Engineered MPEG: a fast H.264 encoder with an ffmpeg-style command line"
 license = "LGPL-2.1-or-later"
 
 [profile.release]

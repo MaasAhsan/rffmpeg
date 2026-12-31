@@ -1,6 +1,6 @@
 //! rempeg: an ffmpeg-style command that turns frames into H.264 MP4 quickly.
 //! Jobs outside the native path are handed, unchanged, to the real ffmpeg.
-mod bridge; mod cabac; mod dsp; mod h264; mod jpeg; mod look; mod mp4; mod tables;
+mod bridge; mod json; mod mcp; mod cabac; mod dsp; mod h264; mod jpeg; mod look; mod mp4; mod tables;
 #[cfg(test)] mod tests;
 use h264::{Config, Encoder, Yuv};
 use std::collections::VecDeque;
@@ -15,18 +15,28 @@ enum Input { JpegPipe(String), JpegSeq(String, u32), Raw(String, Pix, usize, usi
 #[derive(Clone, PartialEq, Debug)]
 struct Job { input: Input, fps: (u32, u32), crf: f32, gop: u32, threads: usize, fast: bool, faststart: bool, overwrite: bool, quiet: bool, out: String }
 
-const HELP: &str = "rempeg 0.3.1 - fast frames-to-MP4 encoder with ffmpeg-style options
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const HELP: &str = "rempeg - fast H.264 encoder with ffmpeg-style options
 
-Native (fast) jobs:
+Use it like ffmpeg:
+  rempeg -i anything.mov -vf scale=1280:-2 -c:v libx264 -crf 20 -c:a aac out.mp4
+  rempeg -framerate 30 -i frames/%04d.png -i music.wav -c:v libx264 -crf 17 -shortest out.mp4
+
+Needs nothing else installed:
   JPEG pipe      ... | rempeg -f image2pipe -framerate 30 -c:v mjpeg -i - -c:v libx264 -crf 17 -pix_fmt yuv420p out.mp4
   JPEG sequence  rempeg -framerate 30 -i frames/%04d.jpg -c:v libx264 -crf 17 -pix_fmt yuv420p out.mp4
   raw frames     ... | rempeg -f rawvideo -pix_fmt rgb24 -s 1920x1080 -r 30 -i - -c:v libx264 -crf 17 -pix_fmt yuv420p out.mp4
   join segments  rempeg -f concat -safe 0 -i list.txt -c copy out.mp4
-Options: -crf N  -g N  -r/-framerate N  -threads N  -movflags +faststart  -y  -n  -v LEVEL
--preset is accepted and ignored: there is one speed.
 
-Any other command line is passed to the real ffmpeg (from PATH, or REMPEG_FFMPEG).
-Set REMPEG_NO_FALLBACK=1 to get an error instead.";
+With ffmpeg installed (on PATH, or named in REMPEG_FFMPEG):
+  Any input, filter, sound or subtitle, to mp4, mov, mkv, ts or flv: ffmpeg reads it, rempeg encodes the picture.
+  Everything else (other encoders, bitrate targets, 10-bit, 4:4:4) runs in ffmpeg unchanged.
+
+Options: -crf N  -preset P  -g N  -r/-framerate N  -threads N  -movflags +faststart  -y  -n  -v LEVEL
+-preset fast and quicker trade some size for speed; all others are the normal mode.
+REMPEG_NO_FALLBACK=1 forbids the use of ffmpeg.
+rempeg agents   add rempeg to Claude Code, Codex, Gemini CLI, VS Code and others
+rempeg mcp      the tool server those agents start (Model Context Protocol)";
 
 fn parse_fps(s: &str) -> Option<(u32, u32)> {
     let ok = |a: u32, b: u32| -> Option<(u32, u32)> { if a == 0 || b == 0 { return None } let (mut x, mut y) = (a, b); while y > 0 { (x, y) = (y, x % y) } let r = (a / x, b / x); (r.0 <= 1_000_000 && r.1 <= 100_000 && r.0 / r.1 <= 1000).then_some(r) };
@@ -285,7 +295,8 @@ fn main() {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let args: Vec<String> = match raw.iter().map(|a| a.to_str().map(String::from)).collect() { Some(a) => a, None => fallback(&raw, "an argument that is not Unicode") };
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "-help") { let _ = writeln!(std::io::stdout(), "{HELP}"); return }
-    if args[0] == "--version" { let _ = writeln!(std::io::stdout(), "rempeg 0.3.1"); return }
+    if args[0] == "mcp" { return mcp::serve() } if args[0] == "agents" { std::process::exit(mcp::agents(&args[1..])) }
+    if args[0] == "--version" { let _ = writeln!(std::io::stdout(), "rempeg {VERSION}"); return }
     let j = match parse(&args) { Ok(j) => j, Err(why) => {
         let p = match bridge::plan(&args) { Ok(p) if std::env::var_os("REMPEG_CHILD").is_none() && std::env::var_os("REMPEG_NO_FALLBACK").is_none() => p, Ok(_) => fallback(&raw, &why), Err(why) => fallback(&raw, &why) };
         if !p.overwrite && std::path::Path::new(&p.out).exists() { say(&format!("{} already exists (use -y to overwrite)", p.out)); std::process::exit(1) }

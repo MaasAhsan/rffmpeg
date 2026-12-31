@@ -1,0 +1,14 @@
+{
+  "name": "rempeg",
+  "version": "0.4.0",
+  "description": "Render, convert, check and compare videos: image frames or any video to H.264 with ffmpeg-style options, plus tools to look at the result.",
+  "mcpServers": {
+    "rempeg": {
+      "command": "${extensionPath}${/}bin${/}rempeg",
+      "args": [
+        "mcp"
+      ]
+    }
+  },
+  "contextFileName": "skills/rempeg/SKILL.md"
+}

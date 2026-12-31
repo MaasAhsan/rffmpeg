@@ -93,6 +93,20 @@ fn args(s: &str) -> Vec<String> { s.split_whitespace().map(String::from).collect
     let o = Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name,width,height,r_frame_rate", "-of", "csv=p=0", &f("o.mp4")]).output().unwrap(); assert_eq!(String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>(), ["h264,64,48,24/1", "aac,0/0"]);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "working files left behind"); let _ = std::fs::remove_dir_all(&dir);
 }
+#[test] fn json() {
+    use json::Json; let t = r#"{"a":[1,-2.5e3,true,null,"x\n\"\u00e9\ud83d\ude00"],"b":{}}"#; let j = Json::parse(t).unwrap(); assert_eq!(j.to_string(), "{\"a\":[1,-2500,true,null,\"x\\n\\\"é😀\"],\"b\":{}}"); assert_eq!(Json::parse(&j.to_string()).unwrap(), j);
+    for b in ["", "{", "[1,]", "{\"a\"}", "\"\\u12\"", "nul", "1 2", "\"\u{1}\"", "\"\\ud800\\u\""] { assert!(Json::parse(b).is_err(), "{b}") } assert!(Json::parse(&"[".repeat(100000)).is_err()); mangle(t.as_bytes(), 20000, |v| { let _ = Json::parse(&String::from_utf8_lossy(v)); });
+}
+#[test] fn tool_server() {
+    use json::Json; let ask = |t: &str| mcp::answer(&Json::parse(t).unwrap()).unwrap(); assert_eq!(mcp::base64(b"any carnal pleas"), "YW55IGNhcm5hbCBwbGVhcw==");
+    assert_eq!(ask(r#"{"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#).unwrap().get("protocolVersion").str(), Some("2025-06-18")); assert_eq!(ask(r#"{"method":"nope"}"#).unwrap_err().0, -32601);
+    assert_eq!(ask(r#"{"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1900-01-01"}}}"#).unwrap_err().0, -32022); assert_eq!(ask(r#"{"method":"server/discover"}"#).unwrap().get("resultType").str(), Some("complete"));
+    let d = std::env::temp_dir().join(format!("rempeg-test-{}-frames", std::process::id())); std::fs::create_dir_all(&d).unwrap(); let dir = d.to_str().unwrap(); for i in 8..12 { std::fs::write(d.join(format!("f{i:04}.png")), "x").unwrap() }
+    let (p, n) = mcp::folder(dir).unwrap(); assert!(p.ends_with("f%04d.png") && n == 8, "{p} {n}"); let r = |t: &str| mcp::render(&Json::parse(&t.replace('@', &dir.replace('\\', "\\\\"))).unwrap()).map(|r| r.0.join(" "));
+    let v = r(r#"{"input":"@","output":"@/o.mp4","fps":24,"width":641}"#).unwrap(); assert!(v.contains("-framerate 24 -start_number 8 -i") && v.contains("scale=640:-2,scale=trunc") && v.contains("bt709"), "{v}");
+    for t in [r#"{"input":"f.mp4","output":"@/o.mp4"}"#, r#"{"input":"@/f0008.png","output":"@/o.mp4"}"#, r#"{"input":"@","output":"@/o.gif"}"#, r#"{"input":"@","output":"@/f0009.png"}"#, r#"{"input":"@","output":"@/o.mp4","quality":99}"#, r#"{"input":"@/none.mp4","output":"@/o.mp4"}"#] { assert!(r(t).is_err(), "{t}") }
+    std::fs::write(d.join("f0013.png"), "x").unwrap(); assert!(mcp::folder(dir).unwrap_err().contains("12 is missing")); let _ = std::fs::remove_dir_all(&d);
+}
 #[test] fn broken_jpeg_is_an_error() {
     assert!(jpeg::decode(&[0xff, 0xd8, 0xff, 0xda, 0, 2], false).is_err()); assert!(jpeg::decode(b"hello", false).is_err()); assert!(next_jpeg(&mut &[0xffu8, 0xd8, 0xff][..]).is_err()); assert!(next_jpeg(&mut &[][..]).unwrap().is_none());
 }

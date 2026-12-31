@@ -146,4 +146,19 @@ pub fn join(exe: &Path, p: &Plan, video: &Path, side: Option<&Path>, start_ms: i
 fn file(p: &str) -> String { if p.starts_with('-') { format!("./{p}") } else { p.into() } }
 /// Working files beside the output, removed when dropped.
 pub struct Temp(pub PathBuf, pub PathBuf);
-impl Temp { pub fn new(out: &str) -> Temp { let n = |s: &str| PathBuf::from(format!("{out}.{}.{s}", std::process::id())); Temp(n("picture.mp4"), n("rest.mkv")) } pub fn clear(&self) { let _ = std::fs::remove_file(&self.0); let _ = std::fs::remove_file(&self.1); } }
+impl Temp { pub fn new(out: &str) -> Temp { let n = |s: &str| PathBuf::from(format!("{out}.{}.{s}", std::process::id())); let t = Temp(n("picture.mp4"), n("rest.mkv")); #[cfg(unix)] interrupt::watch(&t); t } pub fn clear(&self) { let _ = std::fs::remove_file(&self.0); let _ = std::fs::remove_file(&self.1); } }
+
+/// Ctrl-C and `kill` also remove the working files.
+#[cfg(unix)]
+mod interrupt {
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::OnceLock;
+    extern "C" { fn signal(n: i32, f: usize) -> usize; fn unlink(p: *const std::ffi::c_char) -> i32; fn _exit(c: i32) -> !; }
+    static FILES: OnceLock<[std::ffi::CString; 2]> = OnceLock::new();
+    extern "C" fn quit(n: i32) { if let Some(f) = FILES.get() { for p in f { unsafe { unlink(p.as_ptr()); } } } unsafe { _exit(128 + n) } }
+    pub fn watch(t: &super::Temp) {
+        let c = |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap_or_default();
+        // SAFETY: the handler only calls `unlink` and `_exit`, which are allowed in a signal handler, on strings that are never freed. 1 HUP, 2 INT, 15 TERM.
+        if FILES.set([c(&t.0), c(&t.1)]).is_ok() { for n in [1, 2, 15] { unsafe { signal(n, quit as *const () as usize); } } }
+    }
+}

@@ -1,0 +1,31 @@
+{
+  "name": "rempeg",
+  "version": "0.4.0",
+  "description": "Render, convert, check and compare videos: image frames or any video to H.264 with ffmpeg-style options, plus tools to look at the result.",
+  "author": {
+    "name": "MaasAhsan"
+  },
+  "homepage": "https://github.com/MaasAhsan/rempeg",
+  "repository": "https://github.com/MaasAhsan/rempeg",
+  "license": "LGPL-2.1-or-later",
+  "keywords": [
+    "video",
+    "ffmpeg",
+    "h264",
+    "animation",
+    "encoder"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.codex-plugin/mcp.json",
+  "interface": {
+    "displayName": "rempeg",
+    "shortDescription": "Render and check videos",
+    "longDescription": "Render, convert, check and compare videos: image frames or any video to H.264 with ffmpeg-style options, plus tools to look at the result.",
+    "developerName": "MaasAhsan",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ]
+  }
+}

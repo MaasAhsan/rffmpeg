@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "rempeg": {
+      "command": "./bin/rempeg",
+      "args": [
+        "mcp"
+      ],
+      "cwd": "."
+    }
+  }
+}

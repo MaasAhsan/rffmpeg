@@ -1,4 +1,4 @@
-//! H.264 Main-profile encoder: I/P frames, CABAC, quarter-pel motion, adaptive quantization.
+//! H.264 High-profile encoder: I/P frames, CABAC, 4x4 and 8x8 transforms, quarter-pel motion, adaptive quantization.
 //! Each frame is cut into independent slices so threads never share mutable pixels.
 use crate::cabac::{Bits, Cabac};
 use crate::dsp::*;
@@ -9,12 +9,13 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 const PAD: usize = 32;
 const CPAD: usize = 16;
 const EDGE: isize = 24;
-/// Quantizer offsets from CRF for key frames, anchors and the frames between them.
-const QI: f32 = 0.; const QA: f32 = 1.; const QD: f32 = 2.;
+/// Quantizer offsets from CRF for key frames, anchors and the frames between them. They put a given CRF at about
+/// the quality x264 (medium) gives for the same number.
+const QI: f32 = 3.; const QA: f32 = 4.; const QD: f32 = 5.;
 /// Adaptive quantization: strength and the block energy (log2) that counts as average.
-const AQ: f32 = 0.5; const AQ_MID: f32 = 13.0;
+const AQ: f32 = 0.35; const AQ_MID: f32 = 13.0;
 /// Early-exit thresholds in units of lambda: below these a block is at the noise floor and more search is wasted.
-const K_SEARCH: f32 = 16.; const K_SUB: f32 = 20.; const K_SPLIT: f32 = 40.; const K_INTRA: f32 = 20.; const K_I4: f32 = 40.;
+const K_SEARCH: f32 = 16.; const K_SUB: f32 = 20.; 
 const ZS: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]; // coding order -> raster 4x4
 const ZR: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]; // raster -> coding order
 const QPC: [u8; 52] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39];
@@ -39,7 +40,7 @@ impl Kind { fn intra(self) -> bool { matches!(self, Kind::I4 | Kind::I16) } }
 
 /// nz bits: 0..16 luma (raster), 16 luma DC, 17/18 chroma DC, 19..23 Cb AC, 23..27 Cr AC.
 #[derive(Clone, Copy, Default)]
-struct Mb { kind: Kind, cbp: u8, cmode: u8, qp: u8, nz: u32, mv: [[i16; 2]; 4], mvd: [[u8; 2]; 4], i4: [u8; 16] }
+struct Mb { kind: Kind, t8: bool, cbp: u8, cmode: u8, qp: u8, nz: u32, mv: [[i16; 2]; 4], mvd: [[u8; 2]; 4], i4: [u8; 16] }
 
 pub struct Config { pub width: usize, pub height: usize, pub fps: (u32, u32), pub crf: f32, pub keyint: u32, pub threads: usize, pub full_range: bool, pub matrix: u8, /// Keep every reconstructed picture (tests only; costs time).
     pub verify: bool }
@@ -105,7 +106,7 @@ impl Encoder {
         let (fs, rate) = (self.mbw * self.mbh, (self.mbw * self.mbh) as f64 * c.fps.0 as f64 / c.fps.1 as f64);
         let lvl = [(31, 3600, 108000.), (40, 8192, 245760.), (42, 8704, 522240.), (51, 36864, 983040.), (52, 36864, 2073600.)]
             .iter().find(|l| fs <= l.1 && rate <= l.2 && self.mbw.max(self.mbh).pow(2) <= 8 * l.1).map_or(62, |l| l.0);
-        b.u(8, 77); b.u(8, 0); b.u(8, lvl); b.ue(0); b.ue(0); b.ue(0); b.ue(4); b.ue(1); b.u(1, 0);
+        b.u(8, 100); b.u(8, 0); b.u(8, lvl); b.ue(0); b.ue(1); b.ue(0); b.ue(0); b.u(1, 0); b.u(1, 0); b.ue(0); b.ue(0); b.ue(4); b.ue(1); b.u(1, 0);
         b.ue(self.mbw as u32 - 1); b.ue(self.mbh as u32 - 1); b.u(1, 1); b.u(1, 1);
         let (cx, cy) = ((self.mbw * 16 - c.width) as u32 / 2, (self.mbh * 16 - c.height) as u32 / 2);
         b.u(1, (cx + cy > 0) as u32); if cx + cy > 0 { b.ue(0); b.ue(cx); b.ue(0); b.ue(cy) }
@@ -118,7 +119,7 @@ impl Encoder {
         b.u(1, 1); b.align(false);
         let mut p = Bits::default();
         p.ue(0); p.ue(0); p.u(1, 1); p.u(1, 0); p.ue(0); p.ue(0); p.ue(0); p.u(1, 0); p.u(2, 0); p.se(0); p.se(0); p.se(0); p.u(1, 1); p.u(1, 0); p.u(1, 0);
-        p.u(1, 1); p.align(false);
+        p.u(1, 1); p.u(1, 0); p.se(0); p.u(1, 1); p.align(false);
         let wrap = |h: u8, r: &[u8]| { let mut o = vec![]; nal(&mut o, h, r); o.split_off(4) };
         (wrap(0x67, &b.out), wrap(0x68, &p.out))
     }
@@ -237,6 +238,7 @@ struct Slice<'a> { g: Geo, src: &'a Yuv, refp: &'a Pic, y: &'a mut [u8], uv: [&'
 impl std::ops::Deref for Slice<'_> { type Target = Geo; #[inline(always)] fn deref(&self) -> &Geo { &self.g } }
 
 /// Coded levels of one macroblock.
+#[derive(Clone, Copy)]
 struct Lev { y: Soa, ydc: [i16; 16], c: Soa, cdc: [[i16; 4]; 2] }
 
 fn mv_bits(d: i32) -> u32 { if d == 0 { 1 } else { 2 * (32 - d.unsigned_abs().leading_zeros()) + 1 } }
@@ -264,7 +266,7 @@ impl<'a> Slice<'a> {
 
     /// Variance-based quantizer: flat areas get more bits, busy areas fewer.
     fn pick_qp(&self, mx: usize, my: usize) -> i32 {
-        let w = self.src.w; let c = (my * 8) * w / 2 + mx * 8;
+        let w = self.src.w; let my = self.my0 + my; let c = (my * 8) * w / 2 + mx * 8;
         let e = variance(&self.src.y[my * 16 * w + mx * 16..], w, 16) + variance(&self.src.u[c..], w / 2, 8) + variance(&self.src.v[c..], w / 2, 8);
         (self.qp0 + AQ * ((e.max(1) as f32).log2() - AQ_MID)).round().clamp(self.qp0 - 10., self.qp0 + 6.).clamp(1., 51.) as i32
     }
@@ -434,6 +436,39 @@ impl<'a> Slice<'a> {
         }
         cost
     }
+    /// The same with 8x8 blocks and the 8x8 transform.
+    fn intra8(&mut self, mx: usize, my: usize, qp: i32, lam: u32, lim: u32, modes: &mut [u8; 16], lev: &mut Soa, nz: &mut u32) -> u32 {
+        let sw = self.src.w; let mut cost = (lam * 8) >> 4; *nz = 0; let st = self.ls;
+        for b in 0..4 {
+            let (bx, by) = (b & 1, b >> 1); let r = by * 8 + bx * 2; let o = (my * 16 + by * 8) * st + PAD + mx * 16 + bx * 8;
+            let s = &self.src.y[((self.my0 + my) * 16 + by * 8) * sw + mx * 16 + bx * 8..];
+            let (left, top) = (bx > 0 || mx > 0, by > 0 || my > 0); let tr = match b { 0 => my > 0, 1 => my > 0 && mx + 1 < self.mbw, 2 => true, _ => false };
+            // Border as in `intra4`: left bottom to top, corner, top, top-right; then smoothed.
+            let p = &*self.y; let mut e = [128i32; 25];
+            if left { for i in 0..8 { e[7 - i] = p[o + i * st - 1] as i32 } }
+            if top { for i in 0..16 { e[9 + i] = p[o - st + if tr { i } else { i.min(7) }] as i32 } }
+            let corner = left && top; if corner { e[8] = p[o - st - 1] as i32 }
+            let mut f = e; let g = |a: i32, b: i32, c: i32| (a + 2 * b + c + 2) >> 2;
+            if top { for i in 10..24 { f[i] = g(e[i - 1], e[i], e[i + 1]) } f[24] = g(e[23], e[24], e[24]); f[9] = g(if corner { e[8] } else { e[9] }, e[9], e[10]) }
+            if left { for i in 1..7 { f[i] = g(e[i - 1], e[i], e[i + 1]) } f[0] = g(e[0], e[0], e[1]); f[7] = g(if corner { e[8] } else { e[7] }, e[7], e[6]) }
+            if corner { f[8] = g(e[7], e[8], e[9]) }
+            let pm = self.pred_mode(mx, my, r, modes); let mut best = (u32::MAX, 0u8, [0u8; 64]);
+            let sum = |a: &[i32]| a.iter().sum::<i32>(); let dc = match (left, top) { (true, true) => (sum(&f[..8]) + sum(&f[9..17]) + 8) >> 4, (true, false) => (sum(&f[..8]) + 4) >> 3, (false, true) => (sum(&f[9..17]) + 4) >> 3, _ => 128 };
+            let x3 = sa8d_x3(s, sw, f[9..17].try_into().unwrap(), &std::array::from_fn(|i| f[7 - i]), dc);
+            for m in [2, 0, 1, 3, 4, 5, 6, 7, 8u8] {
+                let ok = match m { 0 | 3 | 7 => top, 1 | 8 => left, 2 => true, _ => corner }; if !ok { continue }
+                if m == 3 && (best.0 as f32) < 100. * lam as f32 { break }
+                let bits = (lam * if m == pm { 1 } else { 4 }) >> 4;
+                if m < 3 { let c = x3[m as usize] + bits; if c < best.0 { best.0 = c; best.1 = m } }
+                else { let q = pred8(&f, m, left, top); let c = sa8d1(s, sw, &q) + bits; if c < best.0 { best = (c, m, q) } }
+            }
+            if best.1 < 3 { best.2 = pred8(&f, best.1, left, top) }
+            cost += best.0; if cost > lim { return u32::MAX }
+            for k in [0, 1, 4, 5] { modes[r + k] = best.1 }
+            if code8(s, sw, &best.2, &mut self.y[o..], st, qp, 85, lev, bx * 8, by * 8) { *nz |= 0x33 << r }
+        }
+        cost
+    }
     fn pred_mode(&self, mx: usize, my: usize, r: usize, cur: &[u8; 16]) -> u8 {
         let (bx, by) = (r & 3, r >> 2); let get = |m: &Mb, b: usize| if m.kind == Kind::I4 { m.i4[b] } else { 2 };
         let i = my * self.mbw + mx;
@@ -444,104 +479,147 @@ impl<'a> Slice<'a> {
 
     // ---- macroblock ---------------------------------------------------------------
     fn macroblock(&mut self, mx: usize, my: usize) {
-        let i = my * self.mbw + mx; let sw = self.src.w; let py = self.my0 + my;
+        let i = my * self.mbw + mx; let sw = self.src.w; let py = self.my0 + my; let (ls, cs) = (self.ls, self.cs);
         let (so, sc) = (py * 16 * sw + mx * 16, py * 8 * (sw / 2) + mx * 8);
-        let (o, oc) = (my * 16 * self.ls + PAD + mx * 16, my * 8 * self.cs + CPAD + mx * 8);
+        let (o, oc) = (my * 16 * ls + PAD + mx * 16, my * 8 * cs + CPAD + mx * 8);
         let src = self.src; let sy = &src.y[so..]; let suv = [&src.u[sc..], &src.v[sc..]];
         let qp = self.pick_qp(mx, my); let lam = (4. * 2f32.powf(qp as f32 / 6.)) as u32; // 1/16 units
+        let lam2 = 0.9 * 2f32.powf((qp - 12) as f32 / 3.);
         let mut m = Mb { qp: qp as u8, ..Default::default() };
         let mut lev = Lev { y: [[0; 16]; 16], ydc: [0; 16], c: [[0; 16]; 16], cdc: [[0; 4]; 2] };
         let (mut pred, mut puv) = ([0u8; 256], [[0u8; 64]; 2]);
-        let mut inter_cost = u32::MAX; let mut coded = None; // vector whose residual is already in `lev`
+        // Best inter choice so far, already reconstructed in place: squared error + lambda * bits.
+        let mut inter = f32::MAX; let mut satd_inter = u32::MAX; let mut c16 = (u32::MAX, 2);
+        if self.intra { c16 = self.intra16(mx, my, o, sy, 4) }
         if !self.intra {
-            let mvp = self.mvp(mx, my, 4, &m.mv); let smv = self.skip_mv(mx, my, mvp);
+            let mvp = self.mvp(mx, my, 4, &m.mv); let smv = self.skip_mv(mx, my, mvp); let mut coded = None; let mut skip = f32::MAX;
             if self.mv_ok(mx, my, smv) {
                 let mut t = [0; 256]; let (p, st) = self.luma(mx * 16, py * 16, smv, 16, 16, &mut t);
                 let d = sad(sy, sw, p, st, 16, 16);
                 if d < 100 + (80. * 2f32.powf(qp as f32 / 6.)) as u32 {
                     copy(&mut pred, 16, p, st, 16, 16);
                     self.chroma(mx * 8, py * 8, smv, 8, &mut puv, 0);
-                    self.code_inter(sy, suv, &pred, &puv, qp, &mut m, &mut lev);
-                    if m.cbp == 0 {
-                        copy(&mut self.y[o..], self.g.ls, &pred, 16, 16, 16);
-                        for k in 0..2 { copy(&mut self.uv[k][oc..], self.g.cs, &puv[k], 8, 8, 8) }
-                        m.kind = Kind::Skip; m.mv = [smv; 4]; m.qp = self.last_qp as u8; m.nz = 0; self.last_dqp = false;
-                        let c = 11 + self.skip_ctx(mx, my); self.cabac.bit(c, true); self.mbs[i] = m; return;
+                    skip = (ssd(sy, sw, &pred, 16, 16, 16, peak(qp)) + ssd(suv[0], sw / 2, &puv[0], 8, 8, 8, peak(qp)) + ssd(suv[1], sw / 2, &puv[1], 8, 8, 8, peak(qp))) as f32 + lam2;
+                    if skip < 150. * lam2 { self.code_inter(sy, suv, &pred, &puv, qp, &mut m, &mut lev); coded = Some(smv); }
+                    if coded.is_some() && m.cbp == 0 && skip < 150. * lam2 {
+                        copy(&mut self.y[o..], ls, &pred, 16, 16, 16); for k in 0..2 { copy(&mut self.uv[k][oc..], cs, &puv[k], 8, 8, 8) }
+                        return self.put_skip(mx, my, m, smv);
                     }
-                    coded = Some(smv);
                 }
             }
+            // Flat blocks hold little but grain, which is new in every frame: a smooth intra prediction beats copying old grain.
+            let i16 = self.intra16(mx, my, o, sy, 3); c16 = i16; let i16 = i16.0;
+            let still = skip < f32::MAX && (i16 as f32) < 300. * lam as f32 && i16 < satd(sy, sw, &pred, 16, 16, 16);
+            if still { satd_inter = i16 * 2; m.t8 = false; m.cbp = 0; m.nz = 0; m.mv = [smv; 4]; inter = skip; copy(&mut self.y[o..], ls, &pred, 16, 16, 16); for k in 0..2 { copy(&mut self.uv[k][oc..], cs, &puv[k], 8, 8, 8) } } else {
+            let (spred, spuv) = (pred, puv);
             let sc = |v: [i16; 2]| v.map(|x| ((x as i32 * self.tscale) >> 8) as i16);
             let mut cands = [mvp, sc(self.old[i].mv[0]), sc(self.old[i].mv[3]), smv, mvp];
             if mx > 0 { cands[4] = self.mbs[i - 1].mv[1] } if my > 0 { cands[3] = self.mbs[i - self.mbw].mv[2] }
             let (mv, c) = self.search(mx, my, 0, 0, 16, mvp, &cands, lam);
-            m.kind = Kind::P16; m.mv = [mv; 4]; inter_cost = c + (lam >> 4);
-            if c as f32 > K_SPLIT * lam as f32 {
+            m.kind = Kind::P16; m.mv = [mv; 4]; satd_inter = c + (lam >> 4);
+            let flat = skip < f32::MAX && c > i16;
+            if c as f32 > 10. * lam as f32 && !flat {
                 let mut mvs = m.mv; let mut tot = (lam * 6) >> 4;
                 for b in 0..4 {
                     let p = self.mvp(mx, my, b, &mvs); let prev = if b > 0 { mvs[b - 1] } else { mv };
                     let (v, c) = self.search(mx, my, (b & 1) * 8, (b >> 1) * 8, 8, p, &[mv, p, prev], lam);
-                    mvs[b] = v; tot += c; if tot >= inter_cost { break }
+                    mvs[b] = v; tot += c; if tot >= satd_inter { break }
                 }
-                if tot < inter_cost { inter_cost = tot; m.kind = Kind::P8; m.mv = mvs }
+                if tot < satd_inter { satd_inter = tot; m.kind = Kind::P8; m.mv = mvs }
             }
-        }
-        // Intra candidates: 16x16 first, 4x4 only when it has a chance.
-        let (left, top) = (mx > 0, my > 0);
-        let mut i16b = (u32::MAX, 2u8);
-        let mut t = [0u8; 256];
-        if self.intra || inter_cost as f32 > K_INTRA * lam as f32 { for md in 0..4u8 { if (self.intra || md < 3) && Self::intra_block(self.y, o, self.ls, 16, md, left, top, false, &mut t) {
-            let c = satd(sy, sw, &t, 16, 16, 16) + ((lam * 6) >> 4) + if self.intra { 0 } else { (lam * 6) >> 4 }; if c < i16b.0 { i16b = (c, md) }
-        } } }
-        let mut best = inter_cost;
-        if i16b.0 < best { best = i16b.0; m.kind = Kind::I16 }
-        if self.intra || (best as f32 > K_I4 * lam as f32 && i16b.0 < inter_cost + inter_cost / 4) {
-            let (mut modes, mut l4, mut nz) = ([2; 16], [[0; 16]; 16], 0);
-            if self.intra4(mx, my, qp, lam, best, &mut modes, &mut l4, &mut nz) < best { m.kind = Kind::I4; m.i4 = modes; lev.y = l4; m.nz = nz }
-        }
-        match m.kind {
-            Kind::P16 if coded == Some(m.mv[0]) => self.recon_inter(o, oc, &pred, &puv, qp, &m, &lev),
-            Kind::P16 | Kind::P8 => {
+            if !flat {
+            if !(m.kind == Kind::P16 && coded == Some(mv)) {
                 if m.kind == Kind::P16 {
-                    let mut t = [0; 256]; let (p, st) = self.luma(mx * 16, py * 16, m.mv[0], 16, 16, &mut t); copy(&mut pred, 16, p, st, 16, 16);
-                    self.chroma(mx * 8, py * 8, m.mv[0], 8, &mut puv, 0);
+                    let mut t = [0; 256]; let (p, st) = self.luma(mx * 16, py * 16, mv, 16, 16, &mut t); copy(&mut pred, 16, p, st, 16, 16);
+                    self.chroma(mx * 8, py * 8, mv, 8, &mut puv, 0);
                 } else { for b in 0..4 { let (x, y) = (b & 1, b >> 1);
                     let mut t = [0; 256]; let (p, st) = self.luma(mx * 16 + x * 8, py * 16 + y * 8, m.mv[b], 8, 8, &mut t); copy(&mut pred[y * 128 + x * 8..], 16, p, st, 8, 8);
                     self.chroma(mx * 8 + x * 4, py * 8 + y * 4, m.mv[b], 4, &mut puv, y * 32 + x * 4);
                 } }
                 self.code_inter(sy, suv, &pred, &puv, qp, &mut m, &mut lev);
-                self.recon_inter(o, oc, &pred, &puv, qp, &m, &lev);
             }
-            k => {
-                m.mv = [[0; 2]; 4];
-                if k == Kind::I4 { m.cbp = cbp_luma(m.nz) } else {
-                    Self::intra_block(self.y, o, self.ls, 16, i16b.1, left, top, false, &mut pred); m.i4[0] = i16b.1;
-                    m.nz = 0; self.code_i16(sy, &pred, o, qp, &mut m, &mut lev);
-                }
-                let mut b = (u32::MAX, 0u8);
-                for (cm, md) in [2u8, 1, 0, 3].into_iter().enumerate() { let mut c = 0; let mut ok = true;
-                    for k in 0..2 { ok &= Self::intra_block(self.uv[k], oc, self.cs, 8, md, left, top, true, &mut puv[k]); if ok { c += satd(suv[k], sw / 2, &puv[k], 8, 8, 8) } }
-                    if ok && c + ((lam * cm as u32) >> 4) < b.0 { b = (c + ((lam * cm as u32) >> 4), cm as u8) } }
-                m.cmode = b.1;
-                for k in 0..2 { Self::intra_block(self.uv[k], oc, self.cs, 8, [2, 1, 0, 3][b.1 as usize], left, top, true, &mut puv[k]); }
-                self.code_chroma(suv, &puv, qp, 85, &mut m, &mut lev);
-                self.recon_chroma(oc, &puv, qp, &m, &lev);
+            self.recon_inter(o, oc, &pred, &puv, qp, &m, &lev);
+            let mvb: u32 = if m.kind == Kind::P16 { mv_bits((mv[0] - mvp[0]) as i32) + mv_bits((mv[1] - mvp[1]) as i32) } else { 20 };
+            inter = self.err(sy, suv, sw, o, oc, qp) + lam2 * (bits(&m, &lev) + 3. + mvb as f32);
+            }
+            if skip < f32::MAX && skip <= inter {
+                copy(&mut self.y[o..], ls, &spred, 16, 16, 16); for k in 0..2 { copy(&mut self.uv[k][oc..], cs, &spuv[k], 8, 8, 8) }
+                m.kind = Kind::Skip; m.mv = [smv; 4]; m.cbp = 0; m.nz = 0; m.t8 = false; inter = skip;
+            }
             }
         }
+        if self.intra || inter > 70. * lam2 {
+            let (mut ky, mut kuv, km, kl) = ([0u8; 256], [[0u8; 64]; 2], m, Lev { ..lev });
+            if !self.intra { copy(&mut ky, 16, &self.y[o..], ls, 16, 16); for k in 0..2 { copy(&mut kuv[k], 8, &self.uv[k][oc..], cs, 8, 8) } }
+            let limit = if self.intra || inter > 300. * lam2 { u32::MAX } else { satd_inter.saturating_mul(2) };
+            let found = self.intra_mb(mx, my, o, oc, sy, suv, qp, lam, limit, c16, &mut m, &mut lev);
+            if !self.intra && (!found || self.err(sy, suv, sw, o, oc, qp) + lam2 * (bits(&m, &lev) + 8.) >= inter) {
+                m = km; lev = kl; copy(&mut self.y[o..], ls, &ky, 16, 16, 16); for k in 0..2 { copy(&mut self.uv[k][oc..], cs, &kuv[k], 8, 8, 8) }
+            }
+        }
+        if m.kind == Kind::Skip { let v = m.mv[0]; return self.put_skip(mx, my, m, v) }
         self.write_mb(mx, my, &mut m, &lev);
         self.mbs[i] = m;
     }
+    fn put_skip(&mut self, mx: usize, my: usize, mut m: Mb, mv: [i16; 2]) {
+        m.kind = Kind::Skip; m.mv = [mv; 4]; m.qp = self.last_qp as u8; m.nz = 0; m.cbp = 0; m.t8 = false; m.mvd = Default::default(); self.last_dqp = false;
+        let c = 11 + self.skip_ctx(mx, my); self.cabac.bit(c, true); self.mbs[my * self.mbw + mx] = m;
+    }
+    /// Squared error of the reconstructed macroblock.
+    fn err(&self, sy: &[u8], suv: [&[u8]; 2], sw: usize, o: usize, oc: usize, qp: i32) -> f32 {
+        (ssd(sy, sw, &self.y[o..], self.g.ls, 16, 16, peak(qp)) + ssd(suv[0], sw / 2, &self.uv[0][oc..], self.g.cs, 8, 8, peak(qp)) + ssd(suv[1], sw / 2, &self.uv[1][oc..], self.g.cs, 8, 8, peak(qp))) as f32
+    }
+    /// Cheapest of the first `n` 16x16 intra modes.
+    fn intra16(&self, mx: usize, my: usize, o: usize, sy: &[u8], n: u8) -> (u32, u8) {
+        let mut q = [0; 256]; let mut b = (u32::MAX, 2);
+        for md in 0..n { if Self::intra_block(self.y, o, self.ls, 16, md, mx > 0, my > 0, false, &mut q) { let c = satd(sy, self.src.w, &q, 16, 16, 16); if c < b.0 { b = (c, md) } } }
+        b
+    }
+    /// Choose, code and reconstruct an intra macroblock. False when none costs less than `limit`.
+    fn intra_mb(&mut self, mx: usize, my: usize, o: usize, oc: usize, sy: &[u8], suv: [&[u8]; 2], qp: i32, lam: u32, limit: u32, c16: (u32, u8), m: &mut Mb, lev: &mut Lev) -> bool {
+        let sw = self.src.w; let (left, top) = (mx > 0, my > 0); let mut keep = [0u8; 256];
+        let c = c16.0.saturating_add((lam * 6) >> 4); let mut found = c < limit; let mut best = c.min(limit); let m16 = c16.1;
+        if found { m.kind = Kind::I16 }
+        let (mut modes, mut l, mut nz) = ([2; 16], [[0; 16]; 16], 0); let c = self.intra8(mx, my, qp, lam, best, &mut modes, &mut l, &mut nz);
+        if c < best { best = c; found = true; m.kind = Kind::I4; m.t8 = true; m.i4 = modes; lev.y = l; m.nz = nz; copy(&mut keep, 16, &self.y[o..], self.g.ls, 16, 16) }
+        if !found { return false }
+        let (mut modes, mut l, mut nz) = ([2; 16], [[0; 16]; 16], 0);
+        if (self.intra || !(m.kind == Kind::I4 && (best as f32) < 200. * lam as f32 && m.i4.iter().all(|&v| v < 3))) && self.intra4(mx, my, qp, lam, best, &mut modes, &mut l, &mut nz) < best { m.kind = Kind::I4; m.t8 = false; m.i4 = modes; lev.y = l; m.nz = nz }
+        else if m.kind == Kind::I4 { copy(&mut self.y[o..], self.g.ls, &keep, 16, 16, 16) }
+        m.mv = [[0; 2]; 4];
+        if m.kind == Kind::I4 { m.cbp = cbp_luma(m.nz) } else {
+            let mut pred = [0; 256]; Self::intra_block(self.y, o, self.ls, 16, m16, left, top, false, &mut pred); m.i4[0] = m16;
+            m.nz = 0; m.t8 = false; self.code_i16(sy, &pred, o, qp, m, lev);
+        }
+        let mut b = (u32::MAX, 0u8); let mut puv = [[0u8; 64]; 2];
+        for (cm, md) in [2u8, 1, 0, 3].into_iter().enumerate() { let mut c = 0; let mut ok = true;
+            for k in 0..2 { ok &= Self::intra_block(self.uv[k], oc, self.cs, 8, md, left, top, true, &mut puv[k]); if ok { c += satd(suv[k], sw / 2, &puv[k], 8, 8, 8) } }
+            if ok && c + ((lam * cm as u32) >> 4) < b.0 { b = (c + ((lam * cm as u32) >> 4), cm as u8) } }
+        m.cmode = b.1;
+        for k in 0..2 { Self::intra_block(self.uv[k], oc, self.cs, 8, [2, 1, 0, 3][b.1 as usize], left, top, true, &mut puv[k]); }
+        self.code_chroma(suv, &puv, qp, 85, m, lev);
+        self.recon_chroma(oc, &puv, qp, m, lev);
+        true
+    }
 
     fn code_inter(&self, sy: &[u8], suv: [&[u8]; 2], pred: &[u8; 256], puv: &[[u8; 64]; 2], qp: i32, m: &mut Mb, lev: &mut Lev) {
+        residual8(sy, self.src.w, pred, 16, &mut lev.y); m.t8 = sa8d(&lev.y) < satd(sy, self.src.w, pred, 16, 16, 16);
+        if m.t8 {
+            fdct8(&mut lev.y); let (mut b8, two) = quant8(&mut lev.y, qp, 60); let mut total = 0;
+            for b in 0..4 { if b8 >> b & 1 != 0 { let sc = if two >> b & 1 != 0 { 9 } else { score8(&lev.y, b) }; if sc < 2 { b8 &= !(1 << b) } else { total += sc } } }
+            if total < 3 { b8 = 0 }
+            m.nz = (0..4).filter(|b| b8 >> b & 1 != 0).map(|b| 0x33 << ((b & 1) * 2 + (b >> 1) * 8)).sum(); m.cbp = b8 as u8; m.t8 = b8 != 0;
+            return self.code_chroma(suv, puv, qp, 48, m, lev);
+        }
         residual16(sy, self.src.w, pred, 16, &mut lev.y); fdct(&mut lev.y);
-        let (mut nz, two) = quant(&mut lev.y, qp, 48, false);
+        let (mut nz, two) = quant(&mut lev.y, qp, 60, false);
         // Drop 8x8 groups that hold only a stray +-1: they cost more bits than they are worth.
         if nz != 0 {
             let mut total = 0;
             for b in 0..4 { let mask = 0x33u32 << ((b & 1) * 2 + (b >> 1) * 8); let mut sc = if nz & two & mask != 0 { 9 } else { 0 };
                 if sc == 0 { for r in 0..16 { if nz & mask & 1 << r != 0 { sc += self.score(&lev.y, r, 0); } } }
-                if sc < 4 { nz &= !mask } else { total += sc } }
-            if total < 6 { nz = 0 }
+                if sc < 2 { nz &= !mask } else { total += sc } }
+            if total < 3 { nz = 0 }
         }
         m.nz = nz; m.cbp = cbp_luma(nz);
         self.code_chroma(suv, puv, qp, 48, m, lev);
@@ -575,7 +653,10 @@ impl<'a> Slice<'a> {
     }
     fn recon_inter(&mut self, o: usize, oc: usize, pred: &[u8; 256], puv: &[[u8; 64]; 2], qp: i32, m: &Mb, lev: &Lev) {
         let nz = m.nz & 0xffff;
-        if nz == 0 { copy(&mut self.y[o..], self.g.ls, pred, 16, 16, 16) } else {
+        if nz == 0 { copy(&mut self.y[o..], self.g.ls, pred, 16, 16, 16) } else if m.t8 {
+            let mut c = lev.y; for b in 0..4 { if m.cbp >> b & 1 == 0 { for r in &mut c[b / 2 * 8..][..8] { r[(b & 1) * 8..][..8].fill(0) } } }
+            dequant8(&mut c, qp); idct8(&mut c); add8(&mut self.y[o..], self.g.ls, pred, 16, &c);
+        } else {
             let mut c = lev.y; if nz != 0xffff { for r in c.iter_mut() { for i in 0..16 { r[i] &= -((nz >> i & 1) as i16) } } }
             dequant(&mut c, qp); idct(&mut c); add16(&mut self.y[o..], self.g.ls, pred, 16, &c);
         }
@@ -622,7 +703,7 @@ impl<'a> Slice<'a> {
                 let e = self.intra as usize; let ch = m.cbp >> 4; self.cabac.term0();
                 self.cabac.bit(base + 1, m.cbp & 15 != 0); self.cabac.bit(base + 2, ch != 0); if ch != 0 { self.cabac.bit(base + 2 + e, ch == 2) }
                 self.cabac.bit(base + 3 + e, m.i4[0] & 2 != 0); self.cabac.bit(base + 3 + 2 * e, m.i4[0] & 1 != 0);
-            } else { for r in ZS {
+            } else { let t = |m: Option<Mb>| m.is_some_and(|m| m.t8) as usize; self.cabac.bit(399 + t(l) + t(a), m.t8); for r in ZS { if m.t8 && r & 5 != 0 { continue }
                 let p = self.pred_mode(mx, my, r, &m.i4); let v = m.i4[r]; self.cabac.bit(68, v == p);
                 if v != p { let v = v - (v > p) as u8; for i in 0..3 { self.cabac.bit(69, v >> i & 1 != 0) } }
             } }
@@ -640,6 +721,7 @@ impl<'a> Slice<'a> {
             self.cabac.bit(77 + (lc != 0) as usize + 2 * (ac != 0) as usize, c != 0);
             if c != 0 { self.cabac.bit(81 + (lc == 2) as usize + 2 * (ac == 2) as usize, c == 2) }
         }
+        if m.cbp & 15 != 0 && !m.kind.intra() { let t = |m: Option<Mb>| m.is_some_and(|m| m.t8) as usize; self.cabac.bit(399 + t(l) + t(a), m.t8) }
         if m.cbp == 0 && m.kind != Kind::I16 { m.qp = self.last_qp as u8; self.last_dqp = false; return }
         let d = qp - self.last_qp; let mut v = if d > 0 { 2 * d - 1 } else { -2 * d }; let mut c = self.last_dqp as usize;
         while v > 0 { self.cabac.bit(60 + c, true); c = 2 + (c >> 1); v -= 1 } self.cabac.bit(60 + c, false);
@@ -649,12 +731,13 @@ impl<'a> Slice<'a> {
         let bit = |w: u32, b: usize| (w >> b & 1) as usize;
         let i16k = m.kind == Kind::I16;
         if i16k { let z: [i16; 16] = std::array::from_fn(|i| lev.ydc[ZZ[i]]); self.block::<16>(0, bit(ln, 16) + 2 * bit(an, 16), &z, bit(nz, 16) != 0) }
-        for (n, r) in ZS.into_iter().enumerate() { if m.cbp >> (n >> 2) & 1 != 0 {
+        if m.t8 { for b in 0..4 { if m.cbp >> b & 1 != 0 { self.block8(&lev.y, b) } } }
+        else { for (n, r) in ZS.into_iter().enumerate() { if m.cbp >> (n >> 2) & 1 != 0 {
             let cx = if r & 3 > 0 { bit(nz, r - 1) } else { bit(ln, r + 3) } + 2 * if r > 3 { bit(nz, r - 4) } else { bit(an, r + 12) };
             let on = bit(nz, r) != 0; let mut z = [0i16; 16]; let f = i16k as usize;
             if on { for i in f..16 { z[i - f] = lev.y[ZZ[i]][r] } }
             if i16k { self.block::<15>(1, cx, &z, on) } else { self.block::<16>(2, cx, &z, on) }
-        } }
+        } } }
         if m.cbp >> 4 != 0 { for k in 0..2 { let mut z = [0; 16]; z[..4].copy_from_slice(&lev.cdc[k]); self.block::<4>(3, bit(ln, 17 + k) + 2 * bit(an, 17 + k), &z, bit(nz, 17 + k) != 0) } }
         if m.cbp >> 4 == 2 { for k in 0..2 { for r in 0..4 { let o = 19 + k * 4;
             let cx = if r & 1 > 0 { bit(nz, o + r - 1) } else { bit(ln, o + r + 1) } + 2 * if r > 1 { bit(nz, o + r - 2) } else { bit(an, o + r + 2) };
@@ -677,19 +760,33 @@ impl<'a> Slice<'a> {
     fn block<const N: usize>(&mut self, cat: usize, cx: usize, z: &[i16; 16], on: bool) {
         self.cabac.bit(85 + cat * 4 + cx, on); if !on { return }
         const SIG: [usize; 5] = [0, 15, 29, 44, 47]; const ABS: [usize; 5] = [0, 10, 20, 30, 39];
-        let c = &mut self.cabac; let mut nz = nonzero(z); let last = 31 - nz.leading_zeros() as usize; let (s, dc) = (SIG[cat], cat == 3);
+        let c = &mut self.cabac; let nz = nonzero(z); let last = 31 - nz.leading_zeros() as usize; let (s, dc) = (SIG[cat], cat == 3);
         for i in 0..=last {
             if i == N - 1 { break }
             let x = s + if dc { i.min(2) } else { i }; let on = nz >> i & 1 != 0;
             c.bit(105 + x, on); if on { c.bit(166 + x, i == last) }
         }
-        let (mut one, mut gt) = (0usize, 0usize); let a = 227 + ABS[cat];
+        Self::levels(c, 227 + ABS[cat], 4 - dc as usize, nz as u64, |i| z[i & 15]);
+    }
+    /// Code the luma levels of 8x8 block `b`.
+    #[inline(never)]
+    fn block8(&mut self, y: &Soa, b: usize) {
+        const SIG: [u8; 63] = [0,1,2,3,4,5,5,4,4,3,3,4,4,4,5,5,4,4,4,4,3,3,6,7,7,7,8,9,10,9,8,7,7,6,11,12,13,11,6,7,8,9,14,10,9,8,6,11,12,13,11,6,9,14,10,9,11,12,13,11,14,10,12];
+        const LAST: [u8; 63] = [0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,5,5,5,5,6,6,6,6,7,7,7,7,8,8,8];
+        let z = scan8(y, b); let mut nz = 0u64; for i in 0..64 { nz |= ((z[i] != 0) as u64) << i }
+        let last = 63 - nz.leading_zeros() as usize; let c = &mut self.cabac;
+        for i in 0..=last { if i == 63 { break } let on = nz >> i & 1 != 0; c.bit(402 + SIG[i] as usize, on); if on { c.bit(417 + LAST[i] as usize, i == last) } }
+        Self::levels(c, 426, 4, nz, |i| z[i & 63]);
+    }
+    #[inline(always)]
+    fn levels(c: &mut Cabac, a: usize, top: usize, mut nz: u64, z: impl Fn(usize) -> i16) {
+        let (mut one, mut gt) = (0usize, 0usize);
         while nz != 0 {
-            let i = 31 - nz.leading_zeros(); nz ^= 1 << i;
-            let v = z[i as usize & 15]; let m = v.unsigned_abs() as u32 - 1;
+            let i = 63 - nz.leading_zeros(); nz ^= 1 << i;
+            let v = z(i as usize); let m = v.unsigned_abs() as u32 - 1;
             c.bit(a + if gt > 0 { 0 } else { (1 + one).min(4) }, m > 0);
             if m > 0 {
-                let x = a + 5 + gt.min(4 - dc as usize);
+                let x = a + 5 + gt.min(top);
                 for _ in 1..m.min(14) { c.bit(x, true) } if m < 14 { c.bit(x, false) } else {
                     let (mut r, mut k) = (m - 14, 0); while r >= 1 << k { c.bypass(true); r -= 1 << k; k += 1 } c.bypass(false); while k > 0 { k -= 1; c.bypass(r >> k & 1 != 0) }
                 }
@@ -708,7 +805,7 @@ impl<'a> Slice<'a> {
             for dir in 0..2 {
                 let nb = if dir == 0 { self.left(mx, my) } else { self.above(mx, my) }.copied();
                 for e in 0..4 {
-                    if e == 0 && nb.is_none() { continue }
+                    if e == 0 && nb.is_none() || e & 1 == 1 && m.t8 { continue }
                     let p = if e == 0 { nb.unwrap() } else { m };
                     let mut bs = [0u8; 4];
                     if m.kind.intra() || p.kind.intra() { bs = [if e == 0 { 4 } else { 3 }; 4] }
@@ -734,6 +831,15 @@ impl<'a> Slice<'a> {
 }
 type Vec3 = [bool; 3];
 
+/// Levels of 8x8 block `b` in scan order.
+#[inline(always)]
+fn scan8(y: &Soa, b: usize) -> [i16; 64] { let f = y.as_flattened(); let at = (b >> 1) * 128 + (b & 1) * 8; std::array::from_fn(|i| { let p = ZZ8[i] as usize; f[(at + (p >> 3) * 16 + (p & 7)) & 255] }) }
+fn score8(y: &Soa, b: usize) -> u32 { let (mut s, mut run) = (0, 0u32); for v in scan8(y, b) { if v == 0 { run += 1 } else { s += match run { 0..=3 => 3, 4..=11 => 2, 12..=23 => 1, _ => 0 }; run = 0 } } s }
+/// Rough size of the coded levels in bits.
+fn bits(m: &Mb, lev: &Lev) -> f32 {
+    let mut n = (0, 0); if m.nz & 0x1ffff != 0 { n = weigh(&lev.y) } if m.cbp >> 4 != 0 { let c = weigh(&lev.c); n.0 += c.0; n.1 += c.1 }
+    3. * n.0 as f32 + 1. * (n.1 - n.0) as f32
+}
 fn cbp_luma(nz: u32) -> u8 { (0..4).filter(|b| nz & 0x33 << ((b & 1) * 2 + (b >> 1) * 8) != 0).map(|b| 1 << b).sum() }
 
 type L<const N: usize> = [i16; N];
@@ -794,25 +900,28 @@ fn edge_chroma(p: &mut [u8], o: usize, ac: usize, al: usize, qp: usize, bs: &[u8
     else { for i in 0..8 { let r = &mut p[at + 1 + i * al..][..2]; r[0] = a[i] as u8; r[1] = b[i] as u8 } }
 }
 
-/// 4x4 intra prediction. `e` = left (bottom to top), corner, top (8 samples).
-fn pred4(e: &[i32; 13], mode: u8, left: bool, top: bool) -> [u8; 16] {
-    let mut o = [0u8; 16];
-    let t = |i: usize| e[5 + i]; let l = |i: usize| e[3 - i];
+/// 4x4 and 8x8 intra prediction. `e` = left (bottom to top), corner, top (2N samples).
+fn pred4(e: &[i32; 13], mode: u8, left: bool, top: bool) -> [u8; 16] { predn::<4, 13, 16>(e, mode, left, top) }
+fn pred8(e: &[i32; 25], mode: u8, left: bool, top: bool) -> [u8; 64] { predn::<8, 25, 64>(e, mode, left, top) }
+#[inline(always)]
+fn predn<const N: usize, const E: usize, const A: usize>(e: &[i32; E], mode: u8, left: bool, top: bool) -> [u8; A] {
+    let mut o = [0u8; A]; let k = N as isize;
+    let t = |i: usize| e[N + 1 + i]; let l = |i: usize| e[N - 1 - i];
     let f3 = |a: i32, b: i32, c: i32| ((a + 2 * b + c + 2) >> 2) as u8; let f2 = |a: i32, b: i32| ((a + b + 1) >> 1) as u8;
     // `c(i)`: 3-tap filter centred on the unrolled border at index i
-    let c = |i: isize| { let i = i as usize; f3(e[i - 1], e[i], e[i + 1]) };
-    let dc = match (left, top) { (true, true) => ((0..4).map(|i| t(i) + l(i)).sum::<i32>() + 4) >> 3, (true, false) => ((0..4).map(l).sum::<i32>() + 2) >> 2, (false, true) => ((0..4).map(t).sum::<i32>() + 2) >> 2, _ => 128 } as u8;
-    for y in 0..4usize { for x in 0..4usize {
-        let (xi, yi) = (x as isize, y as isize);
-        o[y * 4 + x] = match mode {
-            0 => t(x) as u8, 1 => l(y) as u8, 2 => dc,
-            3 => if x + y == 6 { f3(t(6), t(7), t(7)) } else { f3(t(x + y), t(x + y + 1), t(x + y + 2)) },
-            4 => c(4 + xi - yi),
-            5 => { let z = 2 * xi - yi; if z < -1 { c(4 + 1 - yi) } else if z == -1 { c(4) } else if z & 1 == 0 { let i = (4 + xi - (yi >> 1)) as usize; f2(e[i], e[i + 1]) } else { c(4 + xi - (yi >> 1)) } }
-            6 => { let z = 2 * yi - xi; if z < -1 { c(4 + xi - 1) } else if z == -1 { c(4) } else if z & 1 == 0 { let i = (4 - (yi - (xi >> 1))) as usize; f2(e[i], e[i - 1]) } else { c(4 - (yi - (xi >> 1))) } }
-            7 => { let i = x + (y >> 1); if y & 1 == 0 { f2(t(i), t(i + 1)) } else { f3(t(i), t(i + 1), t(i + 2)) } }
-            _ => { let z = x + 2 * y; let i = y + (x >> 1); if z > 5 { l(3) as u8 } else if z == 5 { f3(l(2), l(3), l(3)) } else if z & 1 == 0 { f2(l(i), l(i + 1)) } else { f3(l(i), l(i + 1), l(i + 2)) } }
-        }
-    } }
+    let c = |i: isize| { let i = i as usize; f3(e[i - 1], e[i], e[i + 1]) }; let n = N as i32;
+    let dc = match (left, top) { (true, true) => ((0..N).map(|i| t(i) + l(i)).sum::<i32>() + n) / (2 * n), (true, false) => ((0..N).map(l).sum::<i32>() + n / 2) / n, (false, true) => ((0..N).map(t).sum::<i32>() + n / 2) / n, _ => 128 } as u8;
+    let mut fill = |f: &dyn Fn(usize, usize, isize, isize) -> u8| for y in 0..N { for x in 0..N { o[y * N + x] = f(x, y, x as isize, y as isize) } };
+    match mode {
+        0 => fill(&|x, _, _, _| t(x) as u8), 1 => fill(&|_, y, _, _| l(y) as u8), 2 => fill(&|_, _, _, _| dc),
+        3 => fill(&|x, y, _, _| if x + y == 2 * N - 2 { f3(t(2 * N - 2), t(2 * N - 1), t(2 * N - 1)) } else { f3(t(x + y), t(x + y + 1), t(x + y + 2)) }),
+        4 => fill(&|_, _, x, y| c(k + x - y)),
+        5 => fill(&|_, _, x, y| { let z = 2 * x - y; if z < -1 { c(k + 1 + z) } else if z == -1 { c(k) } else if z & 1 == 0 { let i = (k + x - (y >> 1)) as usize; f2(e[i], e[i + 1]) } else { c(k + x - (y >> 1)) } }),
+        6 => fill(&|_, _, x, y| { let z = 2 * y - x; if z < -1 { c(k - 1 - z) } else if z == -1 { c(k) } else if z & 1 == 0 { let i = (k - (y - (x >> 1))) as usize; f2(e[i], e[i - 1]) } else { c(k - (y - (x >> 1))) } }),
+        7 => fill(&|x, y, _, _| { let i = x + (y >> 1); if y & 1 == 0 { f2(t(i), t(i + 1)) } else { f3(t(i), t(i + 1), t(i + 2)) } }),
+        _ => fill(&|x, y, _, _| { let z = x + 2 * y; let i = y + (x >> 1); let m = 2 * N - 3; if z > m { l(N - 1) as u8 } else if z == m { f3(l(N - 2), l(N - 1), l(N - 1)) } else if z & 1 == 0 { f2(l(i), l(i + 1)) } else { f3(l(i), l(i + 1), l(i + 2)) } }),
+    }
     o
 }
+/// Largest pixel error that ordinary quantization leaves at this quantizer.
+fn peak(qp: i32) -> i16 { (6. + 0.3 * 2f32.powf(qp as f32 / 6.)) as i16 }

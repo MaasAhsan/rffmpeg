@@ -294,3 +294,189 @@ pub fn nonzero(z: &[i16; 16]) -> u32 {
     #[cfg(not(target_arch = "x86_64"))]
     { let mut m = 0; for i in 0..16 { m |= ((z[i] != 0) as u32) << i } m }
 }
+
+// ---- 8x8 transform: a macroblock is kept as 16 rows of 16, so one row holds a line of two 8x8 blocks ----
+/// Frame scan: position in the scan -> row * 8 + column of the (transposed) coefficients that `fdct8` leaves.
+pub const ZZ8: [u8; 64] = { let z: [u8; 64] = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63];
+    let mut o = [0; 64]; let mut i = 0; while i < 64 { o[i] = (z[i] & 7) << 3 | z[i] >> 3; i += 1 } o };
+const MF8: [[i32; 6]; 6] = [[13107, 11428, 20972, 12222, 16777, 15481], [11916, 10826, 19174, 11058, 14980, 14290], [10082, 8943, 15978, 9675, 12710, 11985], [9362, 8228, 14913, 8931, 11984, 11259], [8192, 7346, 13159, 7740, 10486, 9777], [7282, 6428, 11570, 6830, 9118, 8640]];
+const DQ8: [[i32; 6]; 6] = [[20, 18, 32, 19, 25, 24], [22, 19, 35, 21, 28, 26], [26, 23, 42, 24, 33, 31], [28, 25, 45, 26, 35, 33], [32, 28, 51, 30, 40, 38], [36, 32, 58, 34, 46, 43]];
+/// Expand the six values per qp % 6 to four row patterns.
+const fn spread(t: [[i32; 6]; 6]) -> [[[i16; 16]; 4]; 6] {
+    const C: [usize; 16] = [0, 3, 4, 3, 3, 1, 5, 1, 4, 5, 2, 5, 3, 1, 5, 1]; let mut o = [[[0; 16]; 4]; 6];
+    let mut q = 0; while q < 6 { let mut y = 0; while y < 4 { let mut x = 0; while x < 16 { o[q][y][x] = t[q][C[y * 4 + (x & 3)]] as i16; x += 1 } y += 1 } q += 1 } o
+}
+static MF8R: [[[i16; 16]; 4]; 6] = spread(MF8); static DQ8R: [[[i16; 16]; 4]; 6] = spread(DQ8);
+
+#[inline(always)]
+pub fn residual8(s: &[u8], ss: usize, p: &[u8], sp: usize, c: &mut Soa) {
+    for y in 0..16 { let (a, b) = (&s[y * ss..y * ss + 16], &p[y * sp..y * sp + 16]); for x in 0..16 { c[y][x] = a[x] as i16 - b[x] as i16 } }
+}
+/// Transpose both 8x8 blocks of eight rows.
+#[inline(always)]
+fn transpose8(r: &mut [[i16; 16]; 8]) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: rows are 32 bytes; AVX2 is part of the build target and checked at start-up.
+    unsafe {
+        let v: [__m256i; 8] = std::array::from_fn(|i| _mm256_loadu_si256(r[i].as_ptr() as _));
+        let a: [__m256i; 8] = std::array::from_fn(|i| { let k = i / 2; if i & 1 == 0 { _mm256_unpacklo_epi16(v[k], v[k + 4]) } else { _mm256_unpackhi_epi16(v[k], v[k + 4]) } });
+        let b: [__m256i; 8] = std::array::from_fn(|i| { let k = i / 2; if i & 1 == 0 { _mm256_unpacklo_epi16(a[k], a[k + 4]) } else { _mm256_unpackhi_epi16(a[k], a[k + 4]) } });
+        for i in 0..8 { let k = i / 2; _mm256_storeu_si256(r[i].as_mut_ptr() as _, if i & 1 == 0 { _mm256_unpacklo_epi16(b[k], b[k + 4]) } else { _mm256_unpackhi_epi16(b[k], b[k + 4]) }) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let t = *r; for y in 0..8 { for x in 0..8 { r[y][x] = t[x][y]; r[y][x + 8] = t[x][y + 8] } } }
+}
+#[inline(always)]
+fn lanes<const N: usize>(f: impl Fn(usize) -> i16) -> [i16; N] { let mut o = [0; N]; for i in 0..N { o[i] = f(i) } o }
+#[inline(always)]
+fn fwd8<const N: usize>(r: &mut [[i16; N]; 8]) {
+    let x = *r; let add = |i: usize, j: usize| lanes::<N>(|k| x[i][k] + x[j][k]); let sub = |i: usize, j: usize| lanes::<N>(|k| x[i][k] - x[j][k]);
+    let (s07, s16, s25, s34) = (add(0, 7), add(1, 6), add(2, 5), add(3, 4)); let (d07, d16, d25, d34) = (sub(0, 7), sub(1, 6), sub(2, 5), sub(3, 4));
+    let a0 = lanes::<N>(|k| s07[k] + s34[k]); let a1 = lanes::<N>(|k| s16[k] + s25[k]); let a2 = lanes::<N>(|k| s07[k] - s34[k]); let a3 = lanes::<N>(|k| s16[k] - s25[k]);
+    let a4 = lanes::<N>(|k| d16[k] + d25[k] + d07[k] + (d07[k] >> 1)); let a5 = lanes::<N>(|k| d07[k] - d34[k] - d25[k] - (d25[k] >> 1));
+    let a6 = lanes::<N>(|k| d07[k] + d34[k] - d16[k] - (d16[k] >> 1)); let a7 = lanes::<N>(|k| d16[k] - d25[k] + d34[k] + (d34[k] >> 1));
+    *r = [lanes::<N>(|k| a0[k] + a1[k]), lanes::<N>(|k| a4[k] + (a7[k] >> 2)), lanes::<N>(|k| a2[k] + (a3[k] >> 1)), lanes::<N>(|k| a5[k] + (a6[k] >> 2)),
+        lanes::<N>(|k| a0[k] - a1[k]), lanes::<N>(|k| a6[k] - (a5[k] >> 2)), lanes::<N>(|k| (a2[k] >> 1) - a3[k]), lanes::<N>(|k| (a4[k] >> 2) - a7[k])];
+}
+#[inline(always)]
+fn inv8<const N: usize>(r: &mut [[i16; N]; 8]) {
+    let x = *r; let p = |a: i16, b: i16| a.wrapping_add(b); let m = |a: i16, b: i16| a.wrapping_sub(b);
+    let a0 = lanes::<N>(|k| p(x[0][k], x[4][k])); let a4 = lanes::<N>(|k| m(x[0][k], x[4][k])); let a2 = lanes::<N>(|k| m(x[2][k] >> 1, x[6][k])); let a6 = lanes::<N>(|k| p(x[2][k], x[6][k] >> 1));
+    let b0 = lanes::<N>(|k| p(a0[k], a6[k])); let b2 = lanes::<N>(|k| p(a4[k], a2[k])); let b4 = lanes::<N>(|k| m(a4[k], a2[k])); let b6 = lanes::<N>(|k| m(a0[k], a6[k]));
+    let a1 = lanes::<N>(|k| m(m(m(x[5][k], x[3][k]), x[7][k]), x[7][k] >> 1)); let a3 = lanes::<N>(|k| m(m(p(x[1][k], x[7][k]), x[3][k]), x[3][k] >> 1));
+    let a5 = lanes::<N>(|k| p(p(m(x[7][k], x[1][k]), x[5][k]), x[5][k] >> 1)); let a7 = lanes::<N>(|k| p(p(p(x[3][k], x[5][k]), x[1][k]), x[1][k] >> 1));
+    let b1 = lanes::<N>(|k| p(a7[k] >> 2, a1[k])); let b3 = lanes::<N>(|k| p(a3[k], a5[k] >> 2)); let b5 = lanes::<N>(|k| m(a3[k] >> 2, a5[k])); let b7 = lanes::<N>(|k| m(a7[k], a1[k] >> 2));
+    *r = [lanes::<N>(|k| p(b0[k], b7[k])), lanes::<N>(|k| p(b2[k], b5[k])), lanes::<N>(|k| p(b4[k], b3[k])), lanes::<N>(|k| p(b6[k], b1[k])),
+        lanes::<N>(|k| m(b6[k], b1[k])), lanes::<N>(|k| m(b4[k], b3[k])), lanes::<N>(|k| m(b2[k], b5[k])), lanes::<N>(|k| m(b0[k], b7[k]))];
+}
+#[inline(always)]
+fn halves(c: &mut Soa) -> impl Iterator<Item = &mut [[i16; 16]; 8]> { c.chunks_exact_mut(8).map(|r| r.try_into().unwrap()) }
+pub fn fdct8(c: &mut Soa) { for r in halves(c) { fwd8(r); transpose8(r); fwd8(r) } }
+/// Inverse transform including the final (x + 32) >> 6.
+pub fn idct8(c: &mut Soa) { for r in halves(c) { inv8(r); transpose8(r); inv8(r); for l in r { for v in l { *v = v.wrapping_add(32) >> 6 } } } }
+/// 8x8-Hadamard cost of a residual, on the same scale as `satd`.
+pub fn sa8d(c: &Soa) -> u32 {
+    let mut c = *c; let mut s = 0u32;
+    #[inline(always)] fn had(r: &mut [[i16; 16]; 8]) { for d in [4, 2, 1] { for i in 0..8 { if i & d == 0 { let (a, b) = (r[i], r[i + d]); r[i] = each(|k| a[k] + b[k]); r[i + d] = each(|k| a[k] - b[k]) } } } }
+    for r in halves(&mut c) { had(r); transpose8(r); had(r); for l in r { s += l.iter().map(|v| v.unsigned_abs() as u32).sum::<u32>() } }
+    (s + 2) >> 2
+}
+/// As `quant`, for 8x8 blocks: bit b of the results stands for 8x8 block b.
+pub fn quant8(c: &mut Soa, qp: i32, dz: i32) -> (u32, u32) {
+    let sh = 16 + qp / 6; let f = (dz << sh) >> 8; let m = &MF8R[qp as usize % 6]; let (mut any, mut two) = (0, 0);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: every row is 32 bytes; AVX2 is part of the build target and checked at start-up.
+    unsafe {
+        let one = _mm256_set1_epi16(1); let (vf, vs) = (_mm256_set1_epi32(f), _mm_cvtsi32_si128(sh)); let bits = |v: __m256i| { let m = _mm256_movemask_epi8(v) as u32; (m & 0xffff != 0) as u32 | ((m >> 16 != 0) as u32) << 1 };
+        for h in 0..2 {
+            let (mut a1, mut a2) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+            for y in 0..8 {
+                let v = _mm256_loadu_si256(c[h * 8 + y].as_ptr() as _); let a = _mm256_abs_epi16(v); let k = _mm256_loadu_si256(m[y & 3].as_ptr() as _);
+                let (lo, hi) = (_mm256_mullo_epi16(a, k), _mm256_mulhi_epu16(a, k)); let q = |x| _mm256_srl_epi32(_mm256_add_epi32(x, vf), vs);
+                let r = _mm256_packs_epi32(q(_mm256_unpacklo_epi16(lo, hi)), q(_mm256_unpackhi_epi16(lo, hi)));
+                a1 = _mm256_or_si256(a1, r); a2 = _mm256_or_si256(a2, _mm256_cmpgt_epi16(r, one));
+                _mm256_storeu_si256(c[h * 8 + y].as_mut_ptr() as _, _mm256_sign_epi16(r, v));
+            }
+            any |= bits(_mm256_cmpgt_epi16(a1, _mm256_setzero_si256())) << (h * 2); two |= bits(a2) << (h * 2);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for y in 0..16 { for x in 0..16 { let v = c[y][x] as i32; let l = (v.abs() * m[y & 3][x] as i32 + f) >> sh; c[y][x] = if v < 0 { -l } else { l } as i16; let b = (y >> 3) * 2 + (x >> 3); any |= ((l != 0) as u32) << b; two |= ((l > 1) as u32) << b } }
+    (any, two)
+}
+#[inline(always)]
+pub fn dequant8(c: &mut Soa, qp: i32) {
+    let (d, k) = (&DQ8R[qp as usize % 6], qp / 6);
+    for y in 0..16 { let d = &d[y & 3]; let r = &mut c[y];
+        if k >= 2 { for x in 0..16 { r[x] = r[x].wrapping_mul(d[x] << (k - 2)) } } else { for x in 0..16 { r[x] = ((r[x] as i32 * d[x] as i32 + (1 << (1 - k))) >> (2 - k)) as i16 } } }
+}
+#[inline(always)]
+pub fn add8(d: &mut [u8], sd: usize, p: &[u8], sp: usize, c: &Soa) {
+    for y in 0..16 { let (o, p) = (&mut d[y * sd..y * sd + 16], &p[y * sp..y * sp + 16]); for x in 0..16 { o[x] = (p[x] as i16).wrapping_add(c[y][x]).clamp(0, 255) as u8 } }
+}
+
+/// Single 8x8 block: cost of a prediction, on the same scale as `satd`.
+#[inline(always)]
+pub fn sa8d1(s: &[u8], ss: usize, p: &[u8; 64]) -> u32 {
+    let mut c = [[0i16; 8]; 8]; for y in 0..8 { let a = &s[y * ss..y * ss + 8]; for x in 0..8 { c[y][x] = a[x] as i16 - p[y * 8 + x] as i16 } }
+    wht(&mut c); flip8(&mut c); wht(&mut c); (c.iter().map(mag).sum::<u32>() + 2) >> 2
+}
+/// Single 8x8 block: residual -> levels -> reconstruction into `d`. Levels go to `lev` at row `ly`, column `lx`.
+pub fn code8(s: &[u8], ss: usize, p: &[u8; 64], d: &mut [u8], sd: usize, qp: i32, dz: i32, lev: &mut Soa, lx: usize, ly: usize) -> bool {
+    let mut c = [[0i16; 8]; 8];
+    for y in 0..8 { let a = &s[y * ss..y * ss + 8]; for x in 0..8 { c[y][x] = a[x] as i16 - p[y * 8 + x] as i16 } }
+    fwd8(&mut c); flip8(&mut c); fwd8(&mut c);
+    let sh = 16 + qp / 6; let f = (dz << sh) >> 8; let m = &MF8R[qp as usize % 6]; let any;
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: two 16-byte rows per load; AVX2 is part of the build target and checked at start-up.
+    unsafe {
+        let (vf, vs) = (_mm256_set1_epi32(f), _mm_cvtsi32_si128(sh)); let mut o = _mm256_setzero_si256();
+        for y in 0..4 {
+            let at = c.as_mut_ptr().add(2 * y) as *mut __m256i; let v = _mm256_loadu_si256(at); let a = _mm256_abs_epi16(v);
+            let r = |i: usize| _mm_loadu_si128(m[i & 3].as_ptr() as _); let k = _mm256_set_m128i(r(2 * y + 1), r(2 * y));
+            let (lo, hi) = (_mm256_mullo_epi16(a, k), _mm256_mulhi_epu16(a, k)); let q = |x| _mm256_srl_epi32(_mm256_add_epi32(x, vf), vs);
+            let r = _mm256_packs_epi32(q(_mm256_unpacklo_epi16(lo, hi)), q(_mm256_unpackhi_epi16(lo, hi)));
+            o = _mm256_or_si256(o, r); _mm256_storeu_si256(at, _mm256_sign_epi16(r, v));
+        }
+        any = _mm256_testz_si256(o, o) == 0;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let mut o = 0; for y in 0..8 { for x in 0..8 { let v = c[y][x] as i32; let l = (v.abs() * m[y & 3][x] as i32 + f) >> sh; o |= l; c[y][x] = if v < 0 { -l } else { l } as i16 } } any = o != 0 }
+    for y in 0..8 { lev[ly + y][lx..lx + 8].copy_from_slice(&c[y]) }
+    if !any { for y in 0..8 { d[y * sd..y * sd + 8].copy_from_slice(&p[y * 8..y * 8 + 8]) } return false }
+    let (q, k) = (&DQ8R[qp as usize % 6], qp / 6);
+    for y in 0..8 { let r = &mut c[y]; if k >= 2 { for x in 0..8 { r[x] = r[x].wrapping_mul(q[y & 3][x] << (k - 2)) } } else { for x in 0..8 { r[x] = ((r[x] as i32 * q[y & 3][x] as i32 + (1 << (1 - k))) >> (2 - k)) as i16 } } }
+    inv8(&mut c); flip8(&mut c); inv8(&mut c);
+    for y in 0..8 { let (o, p) = (&mut d[y * sd..y * sd + 8], &p[y * 8..y * 8 + 8]); for x in 0..8 { o[x] = (p[x] as i16).wrapping_add(c[y][x].wrapping_add(32) >> 6).clamp(0, 255) as u8 } }
+    true
+}
+
+/// Number of non-zero levels and sum of magnitudes.
+pub fn weigh(c: &Soa) -> (u32, u32) {
+    let mut n = [0u16; 16]; let mut s = [0u32; 16];
+    for r in c { for i in 0..16 { let a = r[i].unsigned_abs(); n[i] += (a != 0) as u16; s[i] += a as u32 } }
+    (n.iter().map(|&v| v as u32).sum(), s.iter().sum())
+}
+#[inline(always)]
+/// Squared error, where the part of a difference above `peak` counts 17 times: a few stray pixels are far more
+/// visible than the same error spread out as grain.
+pub fn ssd(a: &[u8], sa: usize, b: &[u8], sb: usize, w: usize, h: usize, peak: i16) -> u32 {
+    assert!(a.len() >= sa * (h - 1) + w && b.len() >= sb * (h - 1) + w);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: bounds asserted above (w is 16 or 8); AVX2 is part of the build target and checked at start-up.
+    unsafe {
+        let mut s = _mm256_setzero_si256();
+        for y in 0..h { let ld = |p: *const u8| _mm256_cvtepu8_epi16(if w == 16 { _mm_loadu_si128(p as _) } else { _mm_loadl_epi64(p as _) });
+            let d = _mm256_sub_epi16(ld(a.as_ptr().add(y * sa)), ld(b.as_ptr().add(y * sb))); let e = _mm256_slli_epi16(_mm256_subs_epu16(_mm256_abs_epi16(d), _mm256_set1_epi16(peak)), 2);
+            s = _mm256_add_epi32(s, _mm256_add_epi32(_mm256_madd_epi16(d, d), _mm256_madd_epi16(e, e))) }
+        let t: [u32; 8] = std::mem::transmute(s); return t.iter().sum();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let mut s = 0; for y in 0..h { for x in 0..w { let d = a[y * sa + x] as i32 - b[y * sb + x] as i32; let e = (d.abs() - peak as i32).max(0); s += (d * d + 16 * e * e) as u32 } } s }
+}
+
+#[inline(always)]
+fn flip8(c: &mut [[i16; 8]; 8]) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: rows are 16 bytes; SSE2 is always present.
+    unsafe {
+        let mut v: [__m128i; 8] = std::array::from_fn(|i| _mm_loadu_si128(c[i].as_ptr() as _));
+        for _ in 0..3 { let t = v; for i in 0..8 { let k = i / 2; v[i] = if i & 1 == 0 { _mm_unpacklo_epi16(t[k], t[k + 4]) } else { _mm_unpackhi_epi16(t[k], t[k + 4]) } } }
+        for i in 0..8 { _mm_storeu_si128(c[i].as_mut_ptr() as _, v[i]) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let t = *c; for y in 0..8 { for x in 0..8 { c[y][x] = t[x][y] } } }
+}
+#[inline(always)]
+fn wht(c: &mut [[i16; 8]; 8]) { for d in [4, 2, 1] { for i in 0..8 { if i & d == 0 { let (a, b) = (c[i], c[i + d]); for k in 0..8 { c[i][k] = a[k] + b[k]; c[i + d][k] = a[k] - b[k] } } } } }
+#[inline(always)]
+fn mag(r: &[i16; 8]) -> u32 { r.iter().map(|v| v.unsigned_abs() as u32).sum() }
+/// Costs of the vertical, horizontal and flat predictions from one transform of the source block.
+pub fn sa8d_x3(s: &[u8], ss: usize, t: &[i32; 8], l: &[i32; 8], dc: i32) -> [u32; 3] {
+    let mut c = [[0i16; 8]; 8]; for y in 0..8 { let a = &s[y * ss..y * ss + 8]; for x in 0..8 { c[y][x] = a[x] as i16 } }
+    wht(&mut c); flip8(&mut c); wht(&mut c); // now c[horizontal][vertical]
+    let one = |e: &[i32; 8]| { let mut v: [i16; 8] = std::array::from_fn(|i| e[i] as i16); for d in [4, 2, 1] { for i in 0..8 { if i & d == 0 { let (a, b) = (v[i], v[i + d]); v[i] = a + b; v[i + d] = a - b } } } v.map(|x| x * 8) };
+    let all: u32 = c.iter().map(mag).sum(); let col: [i16; 8] = std::array::from_fn(|i| c[i][0]);
+    let (t, l) = (one(t), one(l)); let dif = |a: &[i16; 8], b: &[i16; 8]| mag(&std::array::from_fn(|i| a[i] - b[i]));
+    [all - mag(&col) + dif(&col, &t), all - mag(&c[0]) + dif(&c[0], &l), all - c[0][0].unsigned_abs() as u32 + (c[0][0] as i32 - 64 * dc).unsigned_abs()].map(|v| (v + 2) >> 2)
+}

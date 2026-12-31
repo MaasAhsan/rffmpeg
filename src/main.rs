@@ -14,7 +14,7 @@ enum Input { JpegPipe(String), JpegSeq(String, u32), Raw(String, Pix, usize, usi
 #[derive(Clone, PartialEq, Debug)]
 struct Job { input: Input, fps: (u32, u32), crf: f32, gop: u32, threads: usize, faststart: bool, overwrite: bool, quiet: bool, out: String }
 
-const HELP: &str = "rffmpeg 0.2.0 - fast frames-to-MP4 encoder with ffmpeg-style options
+const HELP: &str = "rffmpeg 0.3.0 - fast frames-to-MP4 encoder with ffmpeg-style options
 
 Native (fast) jobs:
   JPEG pipe      ... | rffmpeg -f image2pipe -framerate 30 -c:v mjpeg -i - -c:v libx264 -crf 17 -pix_fmt yuv420p out.mp4
@@ -242,7 +242,7 @@ fn main() {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let args: Vec<String> = match raw.iter().map(|a| a.to_str().map(String::from)).collect() { Some(a) => a, None => fallback(&raw, "an argument that is not Unicode") };
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "-help") { let _ = writeln!(std::io::stdout(), "{HELP}"); return }
-    if args[0] == "--version" { let _ = writeln!(std::io::stdout(), "rffmpeg 0.2.0"); return }
+    if args[0] == "--version" { let _ = writeln!(std::io::stdout(), "rffmpeg 0.3.0"); return }
     let j = match parse(&args) { Ok(j) => j, Err(why) => fallback(&raw, &why) };
     let readers = if matches!(j.input, Input::Concat(_) | Input::Copy(_)) { match open_copy(&j) { Ok(r) => Some(r), Err(why) => fallback(&raw, &why) } } else { None };
     let fail = |m: String| -> ! { say(&m); std::process::exit(1) };

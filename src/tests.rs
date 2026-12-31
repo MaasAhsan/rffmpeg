@@ -31,7 +31,7 @@ fn exact_pics(w: usize, h: usize, crf: f32, threads: usize, keyint: u32, n: usiz
     }
     add(e.finish());
     let f = std::env::temp_dir().join(format!("rffmpeg-test-{}-{w}x{h}-{crf}-{threads}-{keyint}-{n}.h264", std::process::id())); std::fs::write(&f, &bs).unwrap();
-    let o = Command::new("ffmpeg").args(["-v", "warning", "-i"]).arg(&f).args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]).stdin(Stdio::null()).output().expect("the tests need ffmpeg as reference decoder");
+    let o = Command::new("ffmpeg").args(["-v", "warning", "-probesize", "100M", "-i"]).arg(&f).args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]).stdin(Stdio::null()).output().expect("the tests need ffmpeg as reference decoder");
     let _ = std::fs::remove_file(&f); let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.is_empty(), "decoder complained ({w}x{h} crf {crf} thr {threads} {what}): {err}"); assert_eq!(o.stdout.len(), want.len(), "frame count");
     if let Some(i) = (0..want.len()).find(|&i| want[i] != o.stdout[i]) { let fs = w * h * 3 / 2; let r = i % fs; panic!("{w}x{h} crf {crf} thr {threads} {what}: mismatch in frame {} plane {} x {} y {}", i / fs, if r < w * h { 'y' } else { 'c' }, r % w, r / w) }
@@ -42,6 +42,25 @@ fn exact_pics(w: usize, h: usize, crf: f32, threads: usize, keyint: u32, n: usiz
 #[test] fn exact_high_quality() { exact(176, 144, 1., 1, 250, 90, 10) }
 #[test] fn exact_tiny() { exact(16, 16, 20., 4, 3, 8, 10); exact(48, 34, 30., 1, 250, 3, 20) }
 #[test] fn exact_sweep() { for c in (3..51).step_by(4) { exact(128, 96, c as f32, 1, 250, 10, 8) } }
+/// Outlined shapes moving over flat colour must not leave stray dots behind.
+#[test] fn no_stray_pixels() {
+    let (w, h) = (640, 480); let n = 16; let pics: Vec<_> = (0..n).map(|t| {
+        let mut o = Yuv::new(w, h); o.u.fill(128); o.v.fill(128); let t = t as f32;
+        for y in 0..h { for x in 0..w {
+            let mut v = 225f32; for k in 0..12 { let k = k as f32; let (cx, cy) = (60. + k * 47. + t * (3.3 + k * 1.7), 70. + (k * 131.) % 330. + t * (k - 5.5) * 1.3); let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                if d < 34. { v = v.min(170. + k * 4.) } v = v.min(30. + 195. * ((d - 34.).abs() - 1.2).clamp(0., 1.)) }
+            o.y[y * o.w + x] = v as u8 } }
+        std::sync::Arc::new(o) }).collect();
+    let mut stray = 0;
+    for crf in [12., 17., 22.] {
+        let mut e = Encoder::new(Config { width: w, height: h, fps: (30, 1), crf, keyint: 250, threads: 2, full_range: false, matrix: 5, verify: true }); let (mut t, mut got) = (0, vec![]);
+        while t < n { let k = e.room().min(n - t); e.encode(&pics[t..t + k]); t += k; got.extend(e.recon.drain(..)) }
+        e.finish(); got.extend(e.recon.drain(..)); assert_eq!(got.len(), n);
+        for (g, p) in got.iter().zip(&pics) { for y in 1..h - 1 { for x in 1..w - 1 {
+            let i = y * p.w + x; let c = p.y[i]; if [i - 1, i + 1, i - p.w, i + p.w].iter().all(|&j| p.y[j].abs_diff(c) < 6) && g[y * w + x].abs_diff(c) > 30 { stray += 1 } } } }
+    }
+    assert!(stray <= 2, "{stray} stray pixels");
+}
 
 fn args(s: &str) -> Vec<String> { s.split_whitespace().map(String::from).collect() }
 #[test] fn cli_native() {
@@ -102,4 +121,10 @@ fn ffmpeg_make(args: &str, ext: &str) -> Vec<u8> {
         exact_pics(w, h, crf, threads, keyint, n, &format!("kind {kind} keyint {keyint} step {step:?}"), pic, |t| t % 7 == 5 && kind == 4); runs += 1;
     }
     println!("{runs} random clips matched");
+}
+/// Check real footage: `RAW=clip.yuv SIZE=1080x1920 CRF=17 cargo test --release footage -- --ignored`.
+#[test] #[ignore] fn footage() {
+    let v = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into()); let size = v("SIZE", "1080x1920"); let (w, h) = size.split_once('x').map(|(w, h)| (w.parse::<usize>().unwrap(), h.parse::<usize>().unwrap())).unwrap();
+    let d = std::fs::read(v("RAW", "clip.yuv")).unwrap(); let fs = w * h * 3 / 2; let n = v("FRAMES", "12").parse::<usize>().unwrap().min(d.len() / fs);
+    exact_pics(w, h, v("CRF", "17").parse().unwrap(), 4, 250, n, "footage", |t| raw_frame(&d[t * fs..][..fs], Pix::Yuv420, w, h), |_| false);
 }

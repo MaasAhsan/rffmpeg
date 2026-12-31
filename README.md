@@ -12,6 +12,10 @@ It is not a port of all of FFmpeg. It does these jobs itself:
 
 Every other command (audio, filters, other codecs, PNG input) is passed unchanged to the real `ffmpeg`, with a one-line note on stderr. Set `REMPEG_NO_FALLBACK=1` to get an error instead, or `REMPEG_FFMPEG` to choose which ffmpeg it uses.
 
+[![rempeg and ffmpeg encoding the same 150 frames at real speed](media/race.gif)](media/rempeg-promo.mp4)
+
+The same 150 frames of 1080 × 1920 animation with film grain, `-crf 17`, median of 5 runs on a 4-core cloud machine: rempeg 2.28 s and 8.4 MB, ffmpeg 6.1 at its default preset 8.86 s and 9.6 MB, ffmpeg `veryfast` 3.41 s and 9.9 MB. On clean footage without grain, ffmpeg's files are smaller. Click the picture for the full film with sound (37.5 s).
+
 ## Build and use
 
     cargo build --release
